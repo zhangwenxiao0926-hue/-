@@ -1,0 +1,6 @@
+{
+  "name": "玛法·沙城争霸",
+  "description": "经典1.76复古2.5D即时MMORPG网页游戏，还原战法道三职业、八方向等距移动、打怪爆装、全玛法大陆地图探索与百人沙巴克攻城战。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

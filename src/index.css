@@ -1,0 +1,289 @@
+@import "tailwindcss";
+
+:root {
+  --mir-ui-scale: 1;
+  --mir-font-mul: 1;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  input, textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  html, body, #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0b0907;
+    color: #efe3cb;
+    font-family: "SimSun", "Songti SC", "Noto Serif SC", "Microsoft YaHei", serif;
+    font-size: calc(14px * var(--mir-font-mul) * var(--mir-ui-scale));
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 1px solid #ffd43b;
+    outline-offset: 1px;
+  }
+}
+
+.font-display {
+  font-family: "Noto Serif SC", "STSong", "SimSun", serif;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", "Consolas", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Classic 2003 retro hammered stone & dark bronze panel styling */
+.mir-panel {
+  background:
+    repeating-linear-gradient(
+      135deg,
+      rgba(255, 224, 166, 0.015) 0px,
+      rgba(255, 224, 166, 0.015) 2px,
+      transparent 2px,
+      transparent 7px
+    ),
+    radial-gradient(circle at 18% 10%, rgba(116, 91, 56, 0.2), transparent 52%),
+    radial-gradient(circle at 86% 92%, rgba(68, 49, 28, 0.16), transparent 50%),
+    linear-gradient(180deg, #211b14 0%, #16120d 58%, #0f0c09 100%);
+  border: 2px solid #755b3a;
+  outline: 1px solid #18110b;
+  box-shadow:
+    inset 0 1px 0 rgba(232, 196, 132, 0.4),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.9),
+    inset 1px 0 0 rgba(186, 148, 88, 0.24),
+    inset -1px 0 0 rgba(0, 0, 0, 0.78),
+    inset 0 0 18px rgba(0, 0, 0, 0.5),
+    0 12px 34px rgba(0, 0, 0, 0.88);
+}
+
+/* Subtle 4-corner forged bronze rivets */
+.mir-rivet-box {
+  position: relative;
+}
+
+.mir-rivet-box::before,
+.mir-rivet-box::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  height: 4px;
+  pointer-events: none;
+  z-index: 2;
+  background-image:
+    radial-gradient(circle at 2px 2px, #c9a462 0%, #6b502b 58%, #1d140b 100%),
+    radial-gradient(circle at calc(100% - 2px) 2px, #c9a462 0%, #6b502b 58%, #1d140b 100%);
+  background-repeat: no-repeat;
+  opacity: 0.78;
+}
+
+.mir-rivet-box::before {
+  top: 3px;
+}
+
+.mir-rivet-box::after {
+  bottom: 3px;
+}
+
+.mir-panel-header {
+  background:
+    linear-gradient(90deg, rgba(168, 128, 66, 0.14) 0%, rgba(168, 128, 66, 0.03) 30%, rgba(168, 128, 66, 0.03) 70%, rgba(168, 128, 66, 0.14) 100%),
+    linear-gradient(180deg, #3c2e1e 0%, #281e13 52%, #19120b 100%);
+  border-bottom: 1px solid #82663f;
+  box-shadow:
+    inset 0 1px 0 rgba(244, 210, 144, 0.34),
+    0 1px 0 rgba(0, 0, 0, 0.78);
+}
+
+.mir-slot {
+  background:
+    radial-gradient(circle at 50% 45%, #1a1510 0%, #0e0b08 78%, #090705 100%);
+  border: 1px solid #59462e;
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.94),
+    inset 1px 0 3px rgba(0, 0, 0, 0.75),
+    inset 0 -1px 0 rgba(198, 158, 96, 0.2),
+    inset -1px 0 0 rgba(198, 158, 96, 0.1);
+  transition: border-color 110ms ease, box-shadow 110ms ease;
+}
+
+.mir-slot:hover {
+  border-color: #bd9754;
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.92),
+    inset 0 0 8px rgba(204, 160, 78, 0.24),
+    0 0 7px rgba(204, 160, 78, 0.38);
+}
+
+.mir-btn {
+  background: linear-gradient(180deg, #433321 0%, #2b2014 54%, #1d150d 100%);
+  border: 1px solid #866940;
+  color: #f3e4c3;
+  box-shadow:
+    inset 0 1px 0 rgba(238, 202, 134, 0.32),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 2px 4px rgba(0, 0, 0, 0.65);
+  transition: filter 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.mir-btn:hover:not(:disabled) {
+  filter: brightness(1.16);
+  border-color: #d0a65c;
+  color: #fff6df;
+}
+
+.mir-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  filter: brightness(0.95);
+}
+
+.mir-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+
+.mir-btn-primary {
+  background: linear-gradient(180deg, #75291b 0%, #52180f 55%, #370f09 100%);
+  border: 1px solid #c99449;
+  color: #fff0cb;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 218, 152, 0.4),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.72),
+    0 2px 8px rgba(0, 0, 0, 0.76);
+}
+
+.mir-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.18);
+  border-color: #ebb969;
+}
+
+/* Classic 2003 ornate double-bezel HP/MP glass globes */
+.mir-globe-bezel {
+  padding: 4px;
+  border-radius: 9999px;
+  background:
+    conic-gradient(
+      from 215deg,
+      #8f7042 0deg,
+      #4a3720 65deg,
+      #2b1f12 135deg,
+      #7c6036 210deg,
+      #b58f54 280deg,
+      #594226 330deg,
+      #8f7042 360deg
+    );
+  border: 1px solid #17100a;
+  box-shadow:
+    inset 0 1px 1px rgba(255, 224, 160, 0.42),
+    inset 0 -2px 3px rgba(0, 0, 0, 0.85),
+    0 0 0 1px #4d3a23,
+    0 8px 24px rgba(0, 0, 0, 0.9);
+}
+
+.mir-globe-frame {
+  background: radial-gradient(circle at 38% 30%, #241d17 0%, #0d0a08 72%, #050403 100%);
+  border: 2px solid #2b2014;
+  box-shadow:
+    inset 0 0 18px rgba(0, 0, 0, 0.96),
+    inset 0 3px 8px rgba(0, 0, 0, 0.9);
+}
+
+.mir-globe-gloss {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 46% 28% at 34% 21%, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.08) 52%, transparent 78%),
+    radial-gradient(ellipse 18% 10% at 26% 16%, rgba(255, 255, 255, 0.45) 0%, transparent 100%),
+    radial-gradient(ellipse 42% 18% at 54% 86%, rgba(255, 232, 200, 0.12) 0%, transparent 75%),
+    radial-gradient(circle at 50% 50%, transparent 56%, rgba(0, 0, 0, 0.72) 100%);
+}
+
+@keyframes mir-liquid-ripple {
+  0%, 100% {
+    transform: translateX(-8%) scaleY(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translateX(8%) scaleY(1.25);
+    opacity: 0.96;
+  }
+}
+
+.mir-liquid-meniscus {
+  position: absolute;
+  top: -2px;
+  left: -15%;
+  right: -15%;
+  height: 5px;
+  border-radius: 50%;
+  animation: mir-liquid-ripple 2.8s ease-in-out infinite;
+}
+
+.mir-pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Custom dark bronze scrollbars */
+.mir-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.mir-scroll::-webkit-scrollbar-track {
+  background: #0d0a07;
+  border-left: 1px solid #2b2116;
+}
+
+.mir-scroll::-webkit-scrollbar-thumb {
+  background: #675033;
+  border: 1px solid #2e2215;
+}
+
+.mir-scroll::-webkit-scrollbar-thumb:hover {
+  background: #917045;
+}
+
+/* Text outline for readability over game canvas */
+.mir-text-shadow {
+  text-shadow:
+    1px 1px 0 #000,
+    -1px -1px 0 #000,
+    1px -1px 0 #000,
+    -1px 1px 0 #000,
+    0 2px 4px rgba(0, 0, 0, 0.92);
+}
+
+@keyframes pulse-soft {
+  0%, 100% { opacity: 0.78; }
+  50% { opacity: 1; }
+}
+
+.animate-soft-glow {
+  animation: pulse-soft 2.4s ease-in-out infinite;
+}
