@@ -1,19 +1,126 @@
 import Phaser from 'phaser';
-import { ArmorVisual, Gender, MonsterArchetype, PlayerClass, WeaponVisual } from '../types';
+import { ArmorVisual, Gender, MonsterArchetype, MonsterConfig, NpcRole, PlayerClass, WeaponVisual } from '../types';
 import { TileKind } from '../config/maps';
+import {
+  CHAR_ORIGIN_Y,
+  CHAR_WORLD_SCALE,
+  CharPose,
+  HelmetVisual,
+  renderHumanCharacterCanvas,
+} from './characterAssets';
+import {
+  MONSTER_BASE_WORLD_SCALE,
+  MONSTER_ORIGIN_Y,
+  MonsterPose,
+  NpcPose,
+  renderMonsterCanvas,
+  renderNpcCanvas,
+} from './entityAssets';
+
+export {
+  CHAR_ORIGIN_Y,
+  CHAR_WORLD_SCALE,
+  MONSTER_BASE_WORLD_SCALE,
+  MONSTER_ORIGIN_Y,
+};
+export { renderHumanCharacterCanvas as renderCharacterCanvas };
+export { bakeGroundTile, bakeProp, bakeBuilding };
+export type { CharPose, HelmetVisual, MonsterPose, NpcPose };
 
 export const TILE_W = 64;
 export const TILE_H = 32;
 export const WALL_TILE_H = 92; // Taller 2.5D extruded fortress & cave walls
 
-export type HelmetVisual = 'none' | 'bronze' | 'skull' | 'blackiron' | 'god';
-export type CharPose = 'idle' | 'walk0' | 'walk1' | 'walk2' | 'walk3' | 'attack' | 'cast' | 'hit' | 'dead';
+export const V2_ASSET_REGISTRY = {
+  characters: {
+    warrior_starter: '/assets/v2/characters/warrior_starter_4x4.png',
+    warrior_armored: '/assets/v2/characters/warrior_armored_4x4.png',
+  },
+  npcs: {
+    veteran: '/assets/v2/npcs/npc_veteran.png',
+    merchant: '/assets/v2/npcs/npc_merchant.png',
+    guard: '/assets/v2/npcs/npc_guard.png',
+    scholar: '/assets/v2/npcs/npc_scholar.png',
+  },
+  monsters: {
+    scarecrow: '/assets/v2/monsters/mon_scarecrow.png',
+    rakecat: '/assets/v2/monsters/mon_rakecat.png',
+    deer: '/assets/v2/monsters/mon_deer.png',
+    chicken: '/assets/v2/monsters/mon_chicken.png',
+    orc_elite: '/assets/v2/sprites/orc_elite_8dir.png',
+  },
+  terrain: {
+    grass: '/assets/v2/terrain/grass_meadow.png',
+    dirt: '/assets/v2/terrain/dirt_road.png',
+    cobble: '/assets/v2/terrain/cobble_plaza.png',
+    plank: '/assets/v2/terrain/oak_planks.png',
+    courtyard: '/assets/v2/terrain/courtyard_carved.png',
+  },
+} as const;
+
+const V2_ICON_URL_MAP: Record<string, string> = {
+  armor_heavy: '/assets/v2/icons/armor_silver.png',
+  armor_zhanshen: '/assets/v2/icons/armor_gold.png',
+  armor_emo: '/assets/v2/icons/armor_gold.png',
+  armor_youling: '/assets/v2/icons/armor_gold.png',
+  armor_god_war: '/assets/v2/icons/armor_gold.png',
+  armor_god_mage: '/assets/v2/icons/armor_gold.png',
+  armor_god_tao: '/assets/v2/icons/armor_gold.png',
+  helmet: '/assets/v2/icons/helmet_iron.png',
+  oil_bless: '/assets/v2/icons/canteen_brass.png',
+  oil_repair: '/assets/v2/icons/canteen_brass.png',
+};
 
 const itemIconDataUrlCache = new Map<string, string>();
 const charPreviewCache = new Map<string, string>();
+const charPreviewSheetCache = new Map<string, HTMLImageElement>();
+const charPreviewListeners = new Set<() => void>();
 const shadeHexCache = new Map<string, string>();
 const scratchCanvasPool = new Map<string, [HTMLCanvasElement, CanvasRenderingContext2D]>();
 const outlineImgDataPool = new Map<string, ImageData>();
+
+const STARTER_PREVIEW_FRAME_BY_DIR: readonly { frame: number; flipX: boolean }[] = [
+  { frame: 0, flipX: false },
+  { frame: 0, flipX: true },
+  { frame: 6, flipX: true },
+  { frame: 5, flipX: false },
+  { frame: 4, flipX: false },
+  { frame: 5, flipX: true },
+  { frame: 6, flipX: false },
+  { frame: 0, flipX: false },
+];
+
+const ARMORED_PREVIEW_FRAME_BY_DIR: readonly { frame: number; flipX: boolean }[] = [
+  { frame: 0, flipX: false },
+  { frame: 3, flipX: false },
+  { frame: 2, flipX: false },
+  { frame: 1, flipX: false },
+  { frame: 4, flipX: false },
+  { frame: 5, flipX: false },
+  { frame: 2, flipX: true },
+  { frame: 6, flipX: false },
+];
+
+export function preloadV2CharacterPreviewSheets(onReady?: () => void): () => void {
+  if (onReady) charPreviewListeners.add(onReady);
+  const entries: [string, string][] = [
+    ['starter', V2_ASSET_REGISTRY.characters.warrior_starter],
+    ['armored', V2_ASSET_REGISTRY.characters.warrior_armored],
+  ];
+  for (const [k, url] of entries) {
+    if (charPreviewSheetCache.has(k)) continue;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      charPreviewListeners.forEach((cb) => cb());
+    };
+    img.src = url;
+    charPreviewSheetCache.set(k, img);
+  }
+  return () => {
+    if (onReady) charPreviewListeners.delete(onReady);
+  };
+}
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement('canvas');
@@ -68,9 +175,12 @@ function px(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: n
   ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
 }
 
-function registerCanvas(scene: Phaser.Scene, key: string, canvas: HTMLCanvasElement) {
+function registerCanvas(scene: Phaser.Scene, key: string, canvas: HTMLCanvasElement, linear = false) {
   if (!scene.textures.exists(key)) {
     scene.textures.addCanvas(key, canvas);
+    if (!linear && scene.textures.exists(key)) {
+      scene.textures.get(key).setFilter(Phaser.Textures.FilterMode.NEAREST);
+    }
   }
 }
 
@@ -1002,7 +1112,7 @@ function bakeProp(kind: string, color = '#9c2d1f'): HTMLCanvasElement {
     }
   }
 
-  const outlined = applyPixelOutline(fg, 12, 9, 7, 210);
+  const outlined = applyPixelOutline(fg, 14, 10, 8, 175);
   ctx.drawImage(outlined, 0, 0);
   return c;
 }
@@ -1623,444 +1733,7 @@ function bakeFlameTongue(frame: number): HTMLCanvasElement {
   return c;
 }
 
-// ==================== 5. ANATOMICAL 8-DIRECTION RETRO PIXEL CHARACTER SPRITES ====================
-function renderCharacterCanvas(
-  playerClass: PlayerClass,
-  gender: Gender,
-  armor: ArmorVisual,
-  weapon: WeaponVisual,
-  dir: number,
-  pose: CharPose,
-  guildTint?: string,
-  helmet: HelmetVisual = 'none'
-): HTMLCanvasElement {
-  const [c, ctx] = makeCanvas(80, 88);
-  const [fg, fctx] = getScratchCanvas('char_fg', 80, 88);
-  const cx = 40;
-  const footY = 74;
-
-  // Ground cast shadow (drawn directly on output canvas before outlined body)
-  drawCastShadow(
-    ctx,
-    cx,
-    footY + 1,
-    pose === 'dead' ? 22 : 13,
-    pose === 'dead' ? 8 : 5.5,
-    pose === 'dead' ? 2 : 7,
-    0.46
-  );
-
-  // Authentic 2003 1.76 Armor Palettes (布衣/轻盔/中盔/重盔-长袍-战衣/战神-恶魔-幽灵/天魔-法神-天尊)
-  const armorPalettes: Record<
-    PlayerClass,
-    Record<ArmorVisual, { body: string; hi: string; lo: string; trim: string; cape?: string; shoulder?: boolean; aura?: string }>
-  > = {
-    warrior: {
-      cloth: { body: '#736550', hi: '#8f7f66', lo: '#4d4233', trim: '#524432' },
-      light: { body: '#4d5f6e', hi: '#6d8496', lo: '#313e48', trim: '#9caab5' },
-      medium: { body: '#665642', hi: '#857056', lo: '#423628', trim: '#b39972' },
-      heavy: { body: '#525e6b', hi: '#788899', lo: '#323a42', trim: '#c7d3de', cape: '#6b1f18', shoulder: true },
-      epic: { body: '#6b532b', hi: '#96763f', lo: '#423218', trim: '#e0b854', cape: '#821c15', shoulder: true },
-      god: { body: '#9e281d', hi: '#c94032', lo: '#5e140d', trim: '#ffd25a', cape: '#7d1410', shoulder: true, aura: 'rgba(255,190,72,0.22)' },
-    },
-    mage: {
-      cloth: { body: '#736550', hi: '#8f7f66', lo: '#4d4233', trim: '#524432' },
-      light: { body: '#415275', hi: '#5f749e', lo: '#28344c', trim: '#92a8d1' },
-      medium: { body: '#543f66', hi: '#73598a', lo: '#342642', trim: '#b395c9' },
-      heavy: { body: '#5c2648', hi: '#823b68', lo: '#38142b', trim: '#d494bd', cape: '#341540', shoulder: true },
-      epic: { body: '#6e1e26', hi: '#99303b', lo: '#420f14', trim: '#e8a27c', cape: '#471018', shoulder: true },
-      god: { body: '#7a1f44', hi: '#ab3262', lo: '#470f26', trim: '#f2c85b', cape: '#4c1030', shoulder: true, aura: 'rgba(235,140,210,0.2)' },
-    },
-    taoist: {
-      cloth: { body: '#736550', hi: '#8f7f66', lo: '#4d4233', trim: '#524432' },
-      light: { body: '#41635a', hi: '#5c877c', lo: '#273d38', trim: '#8ec2b4' },
-      medium: { body: '#4c6150', hi: '#6b8570', lo: '#2e3d31', trim: '#b2c7a8' },
-      heavy: { body: '#2b5950', hi: '#418073', lo: '#193630', trim: '#94dbc7', cape: '#1f3d38', shoulder: true },
-      epic: { body: '#264b5e', hi: '#3c718c', lo: '#162d38', trim: '#a8e3d6', cape: '#18303d', shoulder: true },
-      god: { body: '#bccbc5', hi: '#e3eee9', lo: '#7e918a', trim: '#3dc496', cape: '#236152', shoulder: true, aura: 'rgba(110,235,190,0.2)' },
-    },
-  };
-  const pal = armorPalettes[playerClass][armor];
-
-  if (pal.aura && pose !== 'dead') {
-    const ag = ctx.createRadialGradient(cx, footY - 26, 2, cx, footY - 26, 22);
-    ag.addColorStop(0, pal.aura);
-    ag.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = ag;
-    ctx.fillRect(cx - 24, footY - 50, 48, 48);
-  }
-
-  if (pose === 'dead') {
-    // Fallen armored hero silhouette
-    px(fctx, cx - 18, footY - 6, 28, 9, pal.body);
-    px(fctx, cx - 15, footY - 6, 20, 3, pal.hi);
-    px(fctx, cx - 6, footY - 5, 4, 8, pal.trim);
-    px(fctx, cx - 23, footY - 3, 7, 5, '#2b2017');
-    px(fctx, cx + 10, footY - 6, 8, 8, '#d9b592');
-    px(fctx, cx + 12, footY - 7, 6, 4, '#241a14');
-    ctx.drawImage(applyPixelOutline(fg, 12, 9, 7, 235), 0, 0);
-    return c;
-  }
-
-  // 8-direction geometry: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW
-  const facingBack = dir === 0 || dir === 1 || dir === 7;
-  const isSide = dir === 2 || dir === 6;
-  const isDiag = dir === 1 || dir === 3 || dir === 5 || dir === 7;
-  const facingX = dir === 1 || dir === 2 || dir === 3 ? 1 : dir === 5 || dir === 6 || dir === 7 ? -1 : 0;
-
-  // Smooth 4-phase walk/run stride
-  const stride =
-    pose === 'walk0' ? 4 :
-    pose === 'walk1' ? 1 :
-    pose === 'walk2' ? -4 :
-    pose === 'walk3' ? -1 : 0;
-  const bob =
-    pose === 'walk0' || pose === 'walk2' ? -2 :
-    pose === 'attack' ? -1 :
-    pose === 'cast' ? -1 : 0;
-  const leanX = pose === 'attack' ? facingX * 3 : 0;
-
-  const isFemale = gender === 'female';
-  const baseTorsoW = isFemale ? 12 : playerClass === 'warrior' ? 16 : 14;
-  const torsoW = isSide ? Math.round(baseTorsoW * 0.72) : isDiag ? Math.round(baseTorsoW * 0.9) : baseTorsoW;
-  const torsoH = playerClass === 'warrior' ? 19 : 21;
-  const bx = cx + leanX;
-  const ty = footY - 35 + bob;
-  const hitFlash = pose === 'hit';
-
-  const bodyCol = hitFlash ? '#ff7c7c' : pal.body;
-  const hiCol = hitFlash ? '#ffb8b8' : pal.hi;
-  const loCol = hitFlash ? '#c94040' : pal.lo;
-  const capeCol = guildTint || pal.cape;
-
-  // Flowing back cape (drawn behind body when facing camera)
-  if (capeCol && !facingBack) {
-    const sway = stride * 0.6;
-    fctx.fillStyle = shadeHex(capeCol, 0.78);
-    fctx.beginPath();
-    fctx.moveTo(bx - torsoW / 2 - 2, ty + 2);
-    fctx.lineTo(bx + torsoW / 2 + 2, ty + 2);
-    fctx.lineTo(bx + torsoW / 2 + 5 - sway, footY - 4);
-    fctx.lineTo(bx - torsoW / 2 - 5 - sway, footY - 4);
-    fctx.closePath();
-    fctx.fill();
-  }
-
-  // Weapon renderer (all 16 iconic 1.76 silhouettes!)
-  const drawWeapon = () => {
-    if (weapon === 'none') return;
-    const wSpecs: Record<
-      WeaponVisual,
-      { blade: string; hi: string; hilt: string; len: number; thick: number; glow?: string }
-    > = {
-      none: { blade: '', hi: '', hilt: '', len: 0, thick: 0 },
-      wood: { blade: '#8f653b', hi: '#b58656', hilt: '#4a3019', len: 22, thick: 3 },
-      iron: { blade: '#96a0a8', hi: '#d4dce3', hilt: '#5c4028', len: 25, thick: 3 },
-      blade: { blade: '#c2ced6', hi: '#f2f7fa', hilt: '#8a5d32', len: 29, thick: 5 }, // 井中月弧刀
-      heavy: { blade: '#8f4732', hi: '#d67858', hilt: '#4f3822', len: 31, thick: 4 }, // 炼狱巨斧
-      judge: { blade: '#b89642', hi: '#ffe285', hilt: '#473018', len: 33, thick: 5, glow: 'rgba(245,198,84,0.42)' }, // 裁决之杖
-      dragon: { blade: '#d99e26', hi: '#fff0a8', hilt: '#8c2218', len: 37, thick: 8, glow: 'rgba(255,175,45,0.58)' }, // 屠龙宝刀
-      wand: { blade: '#5897bf', hi: '#b8e3ff', hilt: '#4a3220', len: 26, thick: 3 }, // 海魂叉
-      staff: { blade: '#8a6642', hi: '#c99c6b', hilt: '#e0a23b', len: 30, thick: 3 }, // 魔杖
-      bone: { blade: '#dfd9cc', hi: '#ffffff', hilt: '#5cd6ff', len: 33, thick: 3, glow: 'rgba(110,220,255,0.48)' }, // 骨玉权杖
-      blood: { blade: '#c92e2e', hi: '#ff9696', hilt: '#2b1414', len: 29, thick: 3, glow: 'rgba(235,60,60,0.52)' }, // 血饮
-      soul: { blade: '#9952e6', hi: '#e3c4ff', hilt: '#4a206b', len: 34, thick: 4, glow: 'rgba(180,102,255,0.58)' }, // 嗜魂法杖
-      tao_sword: { blade: '#9eb5ab', hi: '#deede6', hilt: '#8f6e38', len: 25, thick: 3 },
-      silver_snake: { blade: '#cfe8e2', hi: '#ffffff', hilt: '#4f8272', len: 27, thick: 3 },
-      wuji: { blade: '#87643e', hi: '#c9a473', hilt: '#f0e2be', len: 30, thick: 3 },
-      dragon_sword: { blade: '#45bf91', hi: '#b8ffdf', hilt: '#d9b24c', len: 31, thick: 3, glow: 'rgba(72,224,158,0.48)' }, // 龙纹剑
-      fan: { blade: '#f0c456', hi: '#fff4bd', hilt: '#96281f', len: 20, thick: 11, glow: 'rgba(255,212,102,0.52)' }, // 逍遥扇
-    };
-    const ws = wSpecs[weapon];
-    const side = facingX !== 0 ? facingX : 1;
-    const hx = bx + side * (torsoW / 2 + 2);
-    const hy = ty + (pose === 'cast' ? 1 : pose === 'attack' ? 8 : 11);
-
-    fctx.save();
-    fctx.translate(hx, hy);
-    let ang = side > 0 ? -0.62 : Math.PI + 0.62;
-    if (pose === 'attack') ang = side > 0 ? 0.68 : Math.PI - 0.68;
-    else if (pose === 'cast') ang = -Math.PI / 2 + side * 0.22;
-    else if (pose === 'walk0') ang += side * 0.16;
-    else if (pose === 'walk2') ang -= side * 0.16;
-    fctx.rotate(ang);
-
-    if (ws.glow) {
-      ctx.save();
-      ctx.translate(hx, hy);
-      ctx.rotate(ang);
-      ctx.fillStyle = ws.glow;
-      ctx.fillRect(0, -ws.thick - 1, ws.len + 4, ws.thick * 2 + 3);
-      ctx.restore();
-    }
-
-    if (weapon === 'fan') {
-      fctx.fillStyle = ws.blade;
-      fctx.beginPath();
-      fctx.moveTo(0, 0);
-      fctx.arc(0, 0, 17, -0.78, 0.78);
-      fctx.closePath();
-      fctx.fill();
-      fctx.strokeStyle = ws.hilt;
-      fctx.lineWidth = 1.6;
-      fctx.stroke();
-      fctx.strokeStyle = ws.hi;
-      fctx.lineWidth = 1;
-      for (let r = -0.45; r <= 0.45; r += 0.3) {
-        fctx.beginPath(); fctx.moveTo(0, 0); fctx.lineTo(Math.cos(r) * 15, Math.sin(r) * 15); fctx.stroke();
-      }
-    } else if (weapon === 'heavy') {
-      // 炼狱 double-bitted heavy battleaxe
-      px(fctx, -4, -2, ws.len, 4, ws.hilt);
-      fctx.fillStyle = ws.blade;
-      fctx.beginPath();
-      fctx.moveTo(ws.len - 12, -2);
-      fctx.lineTo(ws.len - 2, -10);
-      fctx.lineTo(ws.len + 3, -4);
-      fctx.lineTo(ws.len + 3, 4);
-      fctx.lineTo(ws.len - 2, 10);
-      fctx.lineTo(ws.len - 12, 2);
-      fctx.closePath();
-      fctx.fill();
-      px(fctx, ws.len - 2, -9, 3, 18, ws.hi);
-    } else if (weapon === 'dragon') {
-      // 屠龙宝刀 massive curved broadblade
-      px(fctx, -5, -2, 8, 4, ws.hilt);
-      px(fctx, 2, -6, 3, 12, '#ffd452');
-      fctx.fillStyle = ws.blade;
-      fctx.beginPath();
-      fctx.moveTo(4, -3);
-      fctx.lineTo(ws.len - 6, -5);
-      fctx.lineTo(ws.len + 2, -1);
-      fctx.lineTo(ws.len - 4, 5);
-      fctx.lineTo(4, 3);
-      fctx.closePath();
-      fctx.fill();
-      px(fctx, 6, -4, ws.len - 12, 2, ws.hi);
-      px(fctx, 10, 0, ws.len - 18, 2, '#6e450c');
-    } else if (weapon === 'judge') {
-      // 裁决之杖 heavy segmented golden mace
-      px(fctx, -4, -2, 8, 4, ws.hilt);
-      px(fctx, 3, -3, ws.len - 2, 6, ws.blade);
-      for (let s = 8; s < ws.len - 2; s += 7) {
-        px(fctx, s, -4, 3, 8, ws.hi);
-      }
-    } else if (weapon === 'blade') {
-      // 井中月 broad curved sabre
-      px(fctx, -4, -2, 7, 4, ws.hilt);
-      px(fctx, 2, -5, 2, 10, '#c9a24b');
-      fctx.fillStyle = ws.blade;
-      fctx.beginPath();
-      fctx.moveTo(4, -2); fctx.lineTo(ws.len, -4); fctx.lineTo(ws.len + 2, 1); fctx.lineTo(ws.len - 6, 4); fctx.lineTo(4, 2);
-      fctx.closePath();
-      fctx.fill();
-      px(fctx, 5, -3, ws.len - 6, 1.5, ws.hi);
-    } else if (weapon === 'staff' || weapon === 'bone' || weapon === 'soul' || weapon === 'wuji') {
-      px(fctx, -4, -1.5, ws.len, 3, ws.blade);
-      px(fctx, -2, -1.5, ws.len - 4, 1, ws.hi);
-      fctx.fillStyle = ws.hilt;
-      fctx.beginPath(); fctx.arc(ws.len, 0, weapon === 'soul' ? 5 : 4, 0, Math.PI * 2); fctx.fill();
-      px(fctx, ws.len - 1, -2, 2, 2, '#ffffff');
-    } else if (weapon === 'wand') {
-      // 海魂 trident
-      px(fctx, -4, -1.5, ws.len - 4, 3, ws.hilt);
-      px(fctx, ws.len - 6, -5, 2, 10, ws.blade);
-      px(fctx, ws.len - 4, -5, 7, 2, ws.hi);
-      px(fctx, ws.len - 4, -1, 9, 2, ws.hi);
-      px(fctx, ws.len - 4, 3, 7, 2, ws.hi);
-    } else {
-      // Swords (木剑/铁剑/血饮/银蛇/龙纹)
-      px(fctx, -4, -1.5, 6, 3, ws.hilt);
-      px(fctx, 1, -4, 2, 8, '#c9a24b');
-      px(fctx, 3, -ws.thick / 2, ws.len - 2, ws.thick, ws.blade);
-      px(fctx, 4, -ws.thick / 2, ws.len - 4, 1, ws.hi);
-    }
-    fctx.restore();
-
-    // Subtle metallic attack swing arc smear on melee attack frame
-    if (pose === 'attack' && playerClass === 'warrior') {
-      ctx.save();
-      ctx.strokeStyle = weapon === 'dragon' ? 'rgba(255,212,102,0.58)' : 'rgba(235,242,250,0.42)';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(bx, ty + 10, 26, side > 0 ? -0.9 : Math.PI - 0.5, side > 0 ? 0.65 : Math.PI + 0.9);
-      ctx.stroke();
-      ctx.restore();
-    }
-    // Cast sparkle at weapon tip
-    if (pose === 'cast') {
-      ctx.fillStyle = playerClass === 'mage' ? 'rgba(120,210,255,0.68)' : 'rgba(130,245,190,0.68)';
-      ctx.beginPath();
-      ctx.arc(hx + side * 6, hy - 22, 6, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  };
-
-  if (facingBack) drawWeapon();
-
-  // Legs / Armored Greaves / Flowing Mage-Taoist Robe Skirt
-  if (playerClass === 'mage' || playerClass === 'taoist') {
-    const skirtSway = stride * 0.45;
-    fctx.fillStyle = loCol;
-    fctx.beginPath();
-    fctx.moveTo(bx - torsoW / 2, ty + 14);
-    fctx.lineTo(bx + torsoW / 2, ty + 14);
-    fctx.lineTo(bx + torsoW / 2 + 3 + skirtSway, footY - 3);
-    fctx.lineTo(bx - torsoW / 2 - 3 + skirtSway, footY - 3);
-    fctx.closePath();
-    fctx.fill();
-    // Lit fold on left of skirt + center embroidered sash panel
-    fctx.fillStyle = bodyCol;
-    fctx.beginPath();
-    fctx.moveTo(bx - torsoW / 2, ty + 14);
-    fctx.lineTo(bx + 1, ty + 14);
-    fctx.lineTo(bx + skirtSway, footY - 3);
-    fctx.lineTo(bx - torsoW / 2 - 2 + skirtSway, footY - 3);
-    fctx.closePath();
-    fctx.fill();
-    if (!facingBack) {
-      px(fctx, bx - 2 + facingX, ty + 15, 4, 16, pal.trim);
-      px(fctx, bx - 1 + facingX, ty + 16, 2, 13, shadeHex(pal.trim, 0.72));
-    }
-    // Boots peeking beneath hem
-    px(fctx, bx - 4 + stride * 0.5, footY - 4, 4, 4, '#241a12');
-    px(fctx, bx + 1 - stride * 0.5, footY - 4, 4, 4, '#1b130d');
-  } else {
-    // Warrior articulated legs & knee-guard greaves
-    const lLegX = isSide ? bx - 2 + stride : bx - 5 + Math.round(stride * 0.6);
-    const rLegX = isSide ? bx - 2 - stride : bx + 1 - Math.round(stride * 0.6);
-    const lFootY = footY - (pose === 'walk0' ? 2 : 0);
-    const rFootY = footY - (pose === 'walk2' ? 2 : 0);
-    // Thighs
-    px(fctx, lLegX, ty + 17, 5, 10, '#362d26');
-    px(fctx, rLegX, ty + 17, 5, 10, '#26201b');
-    // Greaves & boots
-    px(fctx, lLegX, lFootY - 10, 5, 10, pal.trim);
-    px(fctx, lLegX, lFootY - 10, 2, 9, shadeHex(pal.trim, 1.2));
-    px(fctx, lLegX, lFootY - 4, 6, 4, '#241a12');
-    px(fctx, rLegX, rFootY - 10, 5, 10, shadeHex(pal.trim, 0.78));
-    px(fctx, rLegX, rFootY - 4, 6, 4, '#1a120c');
-    // Armored tasset loincloth flap
-    px(fctx, bx - torsoW / 2 + 1, ty + 16, torsoW - 2, 5, bodyCol);
-    px(fctx, bx - 2, ty + 16, 4, 6, pal.trim);
-  }
-
-  // Sculpted Torso / Cuirass / Robe Chest
-  px(fctx, bx - torsoW / 2, ty, torsoW, torsoH, bodyCol);
-  // Left sunlit bevel & right shaded bevel
-  px(fctx, bx - torsoW / 2, ty, Math.max(2, Math.floor(torsoW * 0.3)), torsoH, hiCol);
-  px(fctx, bx + torsoW / 2 - Math.max(2, Math.floor(torsoW * 0.28)), ty, Math.max(2, Math.floor(torsoW * 0.28)), torsoH, loCol);
-  // Tapered waist for female silhouette
-  if (isFemale && !isSide) {
-    fctx.clearRect(Math.round(bx - torsoW / 2), Math.round(ty + 10), 1, 5);
-    fctx.clearRect(Math.round(bx + torsoW / 2 - 1), Math.round(ty + 10), 1, 5);
-  }
-  // Ornate breastplate trim / collar / Taoist-Mage lapel
-  px(fctx, bx - torsoW / 2 + 2, ty + 2, torsoW - 4, 3, pal.trim);
-  if (armor === 'epic' || armor === 'god') {
-    px(fctx, bx - 3, ty + 5, 6, 5, pal.trim);
-    px(fctx, bx - 1, ty + 6, 2, 3, '#fff0b3');
-  }
-  // Leather belt & bronze/gold buckle
-  px(fctx, bx - torsoW / 2, ty + 13, torsoW, 3, '#261b12');
-  if (!facingBack) {
-    px(fctx, bx - 2 + facingX, ty + 13, 4, 3, '#e0b854');
-  }
-
-  // Broad armored pauldrons (护肩) on heavy/epic/god armors
-  if (pal.shoulder) {
-    px(fctx, bx - torsoW / 2 - 4, ty - 1, 6, 7, pal.trim);
-    px(fctx, bx - torsoW / 2 - 4, ty - 1, 4, 2, '#fff4cf');
-    px(fctx, bx + torsoW / 2 - 2, ty - 1, 6, 7, shadeHex(pal.trim, 0.8));
-  }
-
-  // Arms & gauntlets
-  const armY = pose === 'cast' ? ty - 4 : ty + 3;
-  const armLOff = stride * 0.5;
-  px(fctx, bx - torsoW / 2 - 3, armY + armLOff, 4, 11, hiCol);
-  px(fctx, bx - torsoW / 2 - 3, armY + armLOff + 8, 4, 3, '#d9b592');
-  px(fctx, bx + torsoW / 2 - 1, armY - armLOff, 4, 11, loCol);
-  px(fctx, bx + torsoW / 2 - 1, armY - armLOff + 8, 4, 3, '#c49e7a');
-
-  // Back-facing cape draped over shoulders
-  if (capeCol && facingBack) {
-    const sway = stride * 0.5;
-    fctx.fillStyle = capeCol;
-    fctx.beginPath();
-    fctx.moveTo(bx - torsoW / 2 - 2, ty + 2);
-    fctx.lineTo(bx + torsoW / 2 + 2, ty + 2);
-    fctx.lineTo(bx + torsoW / 2 + 4 - sway, footY - 6);
-    fctx.lineTo(bx - torsoW / 2 - 4 - sway, footY - 6);
-    fctx.closePath();
-    fctx.fill();
-    fctx.fillStyle = shadeHex(capeCol, 0.72);
-    fctx.fillRect(Math.round(bx + 1), Math.round(ty + 3), Math.round(torsoW / 2), Math.round(footY - ty - 11));
-    px(fctx, bx - torsoW / 2 - 1, footY - 9, torsoW + 2, 2, pal.trim);
-  }
-
-  // Neck & Head
-  const hy = ty - 12;
-  px(fctx, bx - 2, ty - 2, 4, 3, '#bfa07e'); // neck
-  px(fctx, bx - 5, hy, 10, 11, hitFlash ? '#ffaaaa' : '#dbb894');
-  px(fctx, bx - 5, hy, 3, 10, hitFlash ? '#ffd0d0' : '#ebd0b0'); // sunlit cheek
-  px(fctx, bx + 3, hy, 2, 10, '#bd9772'); // shaded cheek
-
-  // Helmet / Hair based on equipped helmet OR epic/god armor!
-  const effHelmet: HelmetVisual =
-    helmet !== 'none' ? helmet : armor === 'god' ? 'god' : armor === 'epic' ? 'blackiron' : 'none';
-
-  const hairCol = isFemale ? '#241812' : '#1b1512';
-  if (effHelmet === 'god') {
-    px(fctx, bx - 6, hy - 3, 12, 6, pal.trim);
-    px(fctx, bx - 5, hy - 5, 10, 3, '#ffe58f');
-    px(fctx, bx - 2, hy - 8, 4, 4, '#c92a1d'); // crimson helmet plume
-    px(fctx, bx - 6, hy + 2, 2, 6, pal.trim);
-    px(fctx, bx + 4, hy + 2, 2, 6, pal.trim);
-  } else if (effHelmet === 'blackiron') {
-    px(fctx, bx - 6, hy - 2, 12, 6, '#383e45');
-    px(fctx, bx - 6, hy - 2, 5, 3, '#6b7580');
-    px(fctx, bx - 1, hy - 5, 2, 4, '#b8c4cf');
-    px(fctx, bx - 6, hy + 2, 2, 6, '#2b3036');
-    px(fctx, bx + 4, hy + 2, 2, 6, '#2b3036');
-  } else if (effHelmet === 'skull') {
-    px(fctx, bx - 6, hy - 2, 12, 6, '#d9d2c3');
-    px(fctx, bx - 7, hy - 4, 3, 4, '#f0eadc');
-    px(fctx, bx + 4, hy - 4, 3, 4, '#bdb5a4');
-  } else if (effHelmet === 'bronze') {
-    px(fctx, bx - 6, hy - 2, 12, 5, '#8c6b3f');
-    px(fctx, bx - 5, hy - 3, 10, 2, '#b89158');
-  } else {
-    px(fctx, bx - 5, hy - 2, 10, 5, hairCol);
-    if (!isFemale && playerClass === 'taoist') {
-      px(fctx, bx - 2, hy - 5, 4, 3, hairCol); // Taoist topknot
-      px(fctx, bx - 1, hy - 5, 2, 1, '#c9a24b');
-    }
-  }
-
-  // Female long flowing hair / back-facing hair coverage
-  if (isFemale) {
-    px(fctx, bx - 6, hy + 1, 2, 10, hairCol);
-    px(fctx, bx + 4, hy + 1, 2, 10, hairCol);
-  }
-  if (facingBack) {
-    px(fctx, bx - 5, hy + 2, 10, isFemale ? 12 : 8, hairCol);
-  } else {
-    const ex = facingX * 2;
-    px(fctx, bx - 3 + Math.min(1, ex), hy + 5, 2, 2, '#17100c');
-    if (!isSide) {
-      px(fctx, bx + 1 + Math.max(-1, ex), hy + 5, 2, 2, '#17100c');
-    }
-    // Subtle mouth/chin line
-    px(fctx, bx - 1 + facingX, hy + 9, 2, 1, '#a67b5b');
-  }
-
-  if (!facingBack) drawWeapon();
-
-  const outlined = applyPixelOutline(fg, 12, 9, 7, 238);
-  ctx.drawImage(outlined, 0, 0);
-  return c;
-}
-
+// ==================== 5. SEMI-REALISTIC CHARACTER, NPC & MONSTER SPRITE CACHING ====================
 export function getCharacterTextureKey(
   scene: Phaser.Scene,
   playerClass: PlayerClass,
@@ -2072,9 +1745,9 @@ export function getCharacterTextureKey(
   guildTint?: string,
   helmet: HelmetVisual = 'none'
 ): string {
-  const key = `ch2_${playerClass[0]}${gender[0]}_${armor}_${weapon}_${helmet}_${dir}_${pose}_${guildTint || 'n'}`;
+  const key = `ch3_${playerClass[0]}${gender[0]}_${armor}_${weapon}_${helmet}_${dir}_${pose}_${guildTint || 'n'}`;
   if (scene.textures.exists(key)) return key;
-  const canvas = renderCharacterCanvas(playerClass, gender, armor, weapon, dir, pose, guildTint, helmet);
+  const canvas = renderHumanCharacterCanvas(playerClass, gender, armor, weapon, dir, pose, guildTint, helmet);
   registerCanvas(scene, key, canvas);
   return key;
 }
@@ -2088,407 +1761,94 @@ export function getCharacterPreviewUrl(
   guildTint?: string,
   dir = 4
 ): string {
-  const key = `${playerClass}_${gender}_${armor}_${weapon}_${helmet}_${guildTint || 'n'}_${dir}`;
+  if (playerClass === 'warrior') {
+    preloadV2CharacterPreviewSheets();
+    const isUpgraded =
+      armor !== 'cloth' ||
+      (weapon !== 'none' && weapon !== 'wood');
+    const tier = isUpgraded ? 'armored' : 'starter';
+    const sheetImg = charPreviewSheetCache.get(tier);
+    if (sheetImg && sheetImg.complete && sheetImg.naturalWidth >= 1024) {
+      const v2Key = `v2_preview_${tier}_${dir}`;
+      const cachedV2 = charPreviewCache.get(v2Key);
+      if (cachedV2) return cachedV2;
+      const safeDir = ((dir % 8) + 8) % 8;
+      const spec = (tier === 'armored' ? ARMORED_PREVIEW_FRAME_BY_DIR : STARTER_PREVIEW_FRAME_BY_DIR)[safeDir];
+      const cellW = Math.floor(sheetImg.naturalWidth / 4);
+      const cellH = Math.floor(sheetImg.naturalHeight / 4);
+      const col = spec.frame % 4;
+      const row = Math.floor(spec.frame / 4);
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d')!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if (spec.flipX) {
+        ctx.translate(256, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(sheetImg, col * cellW, row * cellH, cellW, cellH, 0, 0, 256, 256);
+      const url = c.toDataURL();
+      charPreviewCache.set(v2Key, url);
+      return url;
+    }
+  }
+
+  const key = `v3_${playerClass}_${gender}_${armor}_${weapon}_${helmet}_${guildTint || 'n'}_${dir}`;
   const cached = charPreviewCache.get(key);
   if (cached) return cached;
-  const c = renderCharacterCanvas(playerClass, gender, armor, weapon, dir, 'idle', guildTint, helmet);
+  const c = renderHumanCharacterCanvas(playerClass, gender, armor, weapon, dir, 'idle', guildTint, helmet);
   const url = c.toDataURL();
   charPreviewCache.set(key, url);
   return url;
 }
 
-// ==================== 6. RETRO PIXEL MONSTERS, BOSSES & ICONIC QILIN BEAST ====================
+export function getNpcTextureKey(
+  scene: Phaser.Scene,
+  role: NpcRole,
+  npcName: string,
+  pose: NpcPose = 'idle',
+  dir = 4
+): string {
+  const isStatue = npcName.includes('雕像');
+  if (!isStatue) {
+    let v2Key: string | null = null;
+    if (role === 'veteran') v2Key = 'v2_npc_veteran';
+    else if (role === 'guard') v2Key = 'v2_npc_guard';
+    else if (role === 'book' || role === 'warehouse') v2Key = 'v2_npc_scholar';
+    else if (role === 'weapon' || role === 'armor' || role === 'potion' || role === 'grocer') v2Key = 'v2_npc_merchant';
+    if (v2Key && scene.textures.exists(v2Key)) return v2Key;
+  }
+  const normDir = dir === 1 || dir === 2 || dir === 3 ? 3 : dir === 5 || dir === 6 || dir === 7 ? 5 : 4;
+  const key = isStatue ? `npc3_statue` : `npc3_${role}_${pose}_${normDir}`;
+  if (scene.textures.exists(key)) return key;
+  const canvas = renderNpcCanvas(role, npcName, pose, normDir);
+  registerCanvas(scene, key, canvas);
+  return key;
+}
+
 export function getMonsterTextureKey(
   scene: Phaser.Scene,
   archetype: MonsterArchetype,
   primary: string,
   secondary: string,
-  pose: 'idle' | 'move' | 'attack' | 'hit' | 'dead',
-  flipX: boolean
+  pose: MonsterPose,
+  dirOrFlip: number | boolean,
+  tier: MonsterConfig['tier'] = 'normal'
 ): string {
-  const key = `mn2_${archetype}_${primary}_${secondary}_${pose}_${flipX ? 1 : 0}`;
+  if (tier === 'starter' || tier === 'normal') {
+    if (archetype === 'scarecrow' && scene.textures.exists('v2_mon_scarecrow')) return 'v2_mon_scarecrow';
+    if (archetype === 'cat' && scene.textures.exists('v2_mon_rakecat')) return 'v2_mon_rakecat';
+    if (archetype === 'deer' && scene.textures.exists('v2_mon_deer')) return 'v2_mon_deer';
+    if (archetype === 'chicken' && scene.textures.exists('v2_mon_chicken')) return 'v2_mon_chicken';
+  }
+  const dir = typeof dirOrFlip === 'boolean' ? (dirOrFlip ? 6 : 2) : dirOrFlip;
+  const facingLeft = dir === 5 || dir === 6 || dir === 7 ? 1 : 0;
+  const key = `mn3_${archetype}_${tier}_${primary}_${secondary}_${pose}_${facingLeft}`;
   if (scene.textures.exists(key)) return key;
-
-  const [c, ctx] = makeCanvas(92, 92);
-  const [fg, fctx] = getScratchCanvas('mon_fg', 92, 92);
-  const cx = 46;
-  const baseY = 78;
-  const col = pose === 'hit' ? '#ff8888' : primary;
-  const hi = pose === 'hit' ? '#ffd0d0' : shadeHex(primary, 1.3);
-  const dark = shadeHex(primary, 0.56);
-  const sec = secondary;
-
-  drawCastShadow(
-    ctx,
-    cx,
-    baseY + 2,
-    pose === 'dead' ? 24 : 18,
-    pose === 'dead' ? 9 : 7,
-    pose === 'dead' ? 2 : 7,
-    0.45
-  );
-
-  if (pose === 'dead') {
-    fctx.fillStyle = dark;
-    fctx.beginPath(); fctx.ellipse(cx, baseY - 2, 20, 7, 0, 0, Math.PI * 2); fctx.fill();
-    px(fctx, cx - 12, baseY - 6, 18, 5, col);
-    px(fctx, cx + 6, baseY - 5, 7, 5, sec);
-    ctx.drawImage(applyPixelOutline(fg, 12, 9, 7, 225), 0, 0);
-    registerCanvas(scene, key, c);
-    return key;
-  }
-
-  const bob = pose === 'move' ? -3 : pose === 'attack' ? -2 : 0;
-  const lunge = pose === 'attack' ? 7 : 0;
-
-  fctx.save();
-  if (flipX) {
-    fctx.translate(92, 0);
-    fctx.scale(-1, 1);
-  }
-
-  switch (archetype) {
-    case 'chicken':
-      px(fctx, cx - 8, baseY - 14 + bob, 16, 10, col);
-      px(fctx, cx - 6, baseY - 14 + bob, 10, 4, hi);
-      px(fctx, cx - 11, baseY - 18 + bob, 5, 6, dark);
-      px(fctx, cx + 5 + lunge * 0.4, baseY - 21 + bob, 7, 8, hi);
-      px(fctx, cx + 7 + lunge * 0.4, baseY - 24 + bob, 4, 3, '#c93226');
-      px(fctx, cx + 12 + lunge * 0.4, baseY - 18 + bob, 4, 2, '#e0a238');
-      px(fctx, cx + 9 + lunge * 0.4, baseY - 19 + bob, 2, 2, '#140e0a');
-      px(fctx, cx - 4, baseY - 5, 2, 6, '#b88628');
-      px(fctx, cx + 2, baseY - 5, 2, 6, '#b88628');
-      break;
-
-    case 'deer':
-      px(fctx, cx - 14, baseY - 24 + bob, 28, 12, col);
-      px(fctx, cx - 11, baseY - 24 + bob, 20, 4, hi);
-      px(fctx, cx + 8 + lunge * 0.4, baseY - 36 + bob, 7, 14, col);
-      px(fctx, cx + 10 + lunge * 0.4, baseY - 40 + bob, 11, 7, hi);
-      px(fctx, cx + 15 + lunge * 0.4, baseY - 38 + bob, 2, 2, '#1a120c');
-      // Antlers
-      px(fctx, cx + 10 + lunge * 0.4, baseY - 48 + bob, 2, 8, sec);
-      px(fctx, cx + 7 + lunge * 0.4, baseY - 46 + bob, 6, 2, sec);
-      px(fctx, cx + 14 + lunge * 0.4, baseY - 49 + bob, 2, 7, sec);
-      px(fctx, cx - 11, baseY - 12, 3, 13, dark);
-      px(fctx, cx - 5, baseY - 12, 3, 13, col);
-      px(fctx, cx + 6, baseY - 12, 3, 13, dark);
-      px(fctx, cx + 11, baseY - 12, 3, 13, col);
-      break;
-
-    case 'scarecrow':
-      px(fctx, cx - 2, baseY - 42, 4, 42, '#4a351e');
-      px(fctx, cx - 16, baseY - 30 + bob, 32, 4, '#4a351e');
-      px(fctx, cx - 10, baseY - 34 + bob, 20, 18, col);
-      px(fctx, cx - 10, baseY - 34 + bob, 8, 18, hi);
-      px(fctx, cx - 15, baseY - 28 + bob, 6, 8, sec);
-      px(fctx, cx + 9, baseY - 28 + bob, 6, 8, sec);
-      px(fctx, cx - 6, baseY - 46 + bob, 12, 12, '#c7a465');
-      px(fctx, cx - 3, baseY - 41 + bob, 2, 2, '#1a0e08');
-      px(fctx, cx + 1, baseY - 41 + bob, 2, 2, '#1a0e08');
-      // Pointed straw hat
-      fctx.fillStyle = '#7a5c2e';
-      fctx.beginPath();
-      fctx.moveTo(cx - 12, baseY - 45 + bob);
-      fctx.lineTo(cx, baseY - 58 + bob);
-      fctx.lineTo(cx + 12, baseY - 45 + bob);
-      fctx.closePath();
-      fctx.fill();
-      break;
-
-    case 'cat':
-      // 钉耙猫 / 多钩猫
-      px(fctx, cx - 9, baseY - 30 + bob, 18, 19, col);
-      px(fctx, cx - 7, baseY - 29 + bob, 8, 14, hi);
-      px(fctx, cx - 7, baseY - 42 + bob, 14, 12, col);
-      px(fctx, cx - 7, baseY - 47 + bob, 4, 5, dark);
-      px(fctx, cx + 3, baseY - 47 + bob, 4, 5, dark);
-      px(fctx, cx - 4, baseY - 37 + bob, 2, 2, '#ffe066');
-      px(fctx, cx + 2, baseY - 37 + bob, 2, 2, '#ffe066');
-      px(fctx, cx - 8, baseY - 12, 5, 12, dark);
-      px(fctx, cx + 3, baseY - 12, 5, 12, dark);
-      // Curved tail
-      fctx.strokeStyle = col; fctx.lineWidth = 3;
-      fctx.beginPath(); fctx.moveTo(cx - 9, baseY - 14); fctx.quadraticCurveTo(cx - 20, baseY - 20, cx - 16, baseY - 32); fctx.stroke();
-      // Iron rake / hook
-      px(fctx, cx + 9 + lunge, baseY - 42 + bob, 3, 30, '#593e22');
-      px(fctx, cx + 5 + lunge, baseY - 45 + bob, 11, 3, sec);
-      px(fctx, cx + 5 + lunge, baseY - 49 + bob, 2, 5, '#dce3e8');
-      px(fctx, cx + 9 + lunge, baseY - 49 + bob, 2, 5, '#dce3e8');
-      px(fctx, cx + 14 + lunge, baseY - 49 + bob, 2, 5, '#dce3e8');
-      break;
-
-    case 'orc':
-      px(fctx, cx - 11, baseY - 34 + bob, 22, 22, col);
-      px(fctx, cx - 9, baseY - 32 + bob, 10, 14, hi);
-      px(fctx, cx - 11, baseY - 18 + bob, 22, 4, '#3d2817');
-      px(fctx, cx - 8, baseY - 47 + bob, 16, 13, col);
-      px(fctx, cx - 4, baseY - 42 + bob, 3, 2, '#ff4d3b');
-      px(fctx, cx + 2, baseY - 42 + bob, 3, 2, '#ff4d3b');
-      px(fctx, cx - 5, baseY - 37 + bob, 2, 3, '#f0ead8');
-      px(fctx, cx + 3, baseY - 37 + bob, 2, 3, '#f0ead8');
-      px(fctx, cx - 9, baseY - 12, 6, 13, dark);
-      px(fctx, cx + 3, baseY - 12, 6, 13, dark);
-      // Heavy axe
-      px(fctx, cx + 11 + lunge, baseY - 44 + bob, 4, 30, '#4a321d');
-      px(fctx, cx + 13 + lunge, baseY - 46 + bob, 10, 12, sec);
-      break;
-
-    case 'snake':
-      fctx.strokeStyle = col;
-      fctx.lineWidth = 7;
-      fctx.lineCap = 'round';
-      fctx.beginPath();
-      fctx.moveTo(cx - 18, baseY - 4);
-      fctx.quadraticCurveTo(cx - 4, baseY - 12, cx + 2, baseY - 6);
-      fctx.quadraticCurveTo(cx + 10, baseY - 20, cx + 6 + lunge, baseY - 32 + bob);
-      fctx.stroke();
-      fctx.strokeStyle = sec;
-      fctx.lineWidth = 2;
-      fctx.beginPath();
-      fctx.moveTo(cx - 12, baseY - 6); fctx.lineTo(cx + 4, baseY - 14);
-      fctx.stroke();
-      px(fctx, cx + 2 + lunge, baseY - 36 + bob, 10, 6, hi);
-      px(fctx, cx + 9 + lunge, baseY - 35 + bob, 2, 2, '#ff3b30');
-      px(fctx, cx + 12 + lunge, baseY - 33 + bob, 5, 1, '#e03131'); // forked tongue
-      break;
-
-    case 'skeleton':
-    case 'summon_skel':
-      // Ribcage & spine
-      px(fctx, cx - 2, baseY - 36 + bob, 4, 22, col);
-      for (let ry = 0; ry < 4; ry++) {
-        px(fctx, cx - 8, baseY - 34 + ry * 4 + bob, 16, 2, ry % 2 === 0 ? hi : col);
-      }
-      px(fctx, cx - 7, baseY - 17 + bob, 14, 4, dark); // pelvis
-      px(fctx, cx - 6, baseY - 13, 3, 13, col);
-      px(fctx, cx + 3, baseY - 13, 3, 13, col);
-      // Skull
-      px(fctx, cx - 6, baseY - 48 + bob, 12, 11, hi);
-      px(fctx, cx - 4, baseY - 44 + bob, 3, 3, '#140c08');
-      px(fctx, cx + 1, baseY - 44 + bob, 3, 3, '#140c08');
-      px(fctx, cx - 3, baseY - 39 + bob, 6, 2, '#241c14');
-      // Bone battle axe
-      px(fctx, cx + 8 + lunge, baseY - 48 + bob, 3, 32, '#594228');
-      px(fctx, cx + 10 + lunge, baseY - 50 + bob, 10, 12, archetype === 'summon_skel' ? '#7ce8c8' : sec);
-      break;
-
-    case 'zombie':
-    case 'corpse_king': {
-      const isKing = archetype === 'corpse_king';
-      const w = isKing ? 24 : 18;
-      px(fctx, cx - w / 2, baseY - 34 + bob, w, 22, col);
-      px(fctx, cx - w / 2 + 2, baseY - 32 + bob, w / 2, 16, hi);
-      // Tattered priest/miner robe strips
-      px(fctx, cx - w / 2, baseY - 16 + bob, w, 5, sec);
-      px(fctx, cx - 7, baseY - 47 + bob, 14, 13, isKing ? '#8ab096' : '#85947c');
-      px(fctx, cx - 4, baseY - 42 + bob, 3, 2, isKing ? '#ffd43b' : '#d9382e');
-      px(fctx, cx + 1, baseY - 42 + bob, 3, 2, isKing ? '#ffd43b' : '#d9382e');
-      px(fctx, cx - 7, baseY - 12, 5, 12, dark);
-      px(fctx, cx + 2, baseY - 12, 5, 12, dark);
-      if (isKing) {
-        // Heavy iron chain wrapped around corpse king
-        px(fctx, cx + w / 2 + lunge, baseY - 42 + bob, 4, 28, '#69727a');
-        px(fctx, cx + w / 2 + 2 + lunge, baseY - 20 + bob, 8, 8, '#9ea8b0');
-        px(fctx, cx - 8, baseY - 50 + bob, 16, 4, '#c9a24b');
-      } else {
-        // Outstretched arms
-        px(fctx, cx + 7 + lunge * 0.6, baseY - 30 + bob, 11, 4, '#85947c');
-      }
-      break;
-    }
-
-    case 'centipede':
-    case 'maggot': {
-      const segs = archetype === 'centipede' ? 6 : 4;
-      for (let s = 0; s < segs; s++) {
-        const sx = cx - 22 + s * 8;
-        const sy = baseY - 14 + Math.sin(s * 1.1 + (pose === 'move' ? 1 : 0)) * 3;
-        px(fctx, sx, sy, 10, 10, s % 2 === 0 ? col : dark);
-        px(fctx, sx + 2, sy + 1, 6, 3, hi);
-        if (archetype === 'centipede') px(fctx, sx + 3, sy + 9, 2, 5, sec);
-      }
-      px(fctx, cx + 20 + lunge, baseY - 16, 6, 4, sec);
-      break;
-    }
-
-    case 'bug':
-    case 'bee':
-      px(fctx, cx - 15, baseY - 26 + bob, 30, 17, col);
-      px(fctx, cx - 11, baseY - 30 + bob, 22, 8, hi);
-      if (archetype === 'bee') {
-        ctx.fillStyle = 'rgba(220,238,248,0.45)';
-        ctx.beginPath(); ctx.ellipse(cx - 7, baseY - 36 + bob, 13, 5, -0.4, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.ellipse(cx + 7, baseY - 36 + bob, 13, 5, 0.4, 0, Math.PI * 2); ctx.fill();
-      } else {
-        px(fctx, cx + 11 + lunge, baseY - 22 + bob, 15, 6, sec);
-        px(fctx, cx + 20 + lunge, baseY - 28 + bob, 6, 7, hi);
-        px(fctx, cx + 13 + lunge, baseY - 13 + bob, 13, 5, dark);
-      }
-      for (let l = -11; l <= 11; l += 6) px(fctx, cx + l, baseY - 10, 3, 10, dark);
-      break;
-
-    case 'boar':
-      // Iconic Stone Tomb Red/Black/White Boar (红/黑/白野猪) wielding iron mace!
-      px(fctx, cx - 15, baseY - 38 + bob, 30, 26, col);
-      px(fctx, cx - 13, baseY - 36 + bob, 14, 18, hi);
-      px(fctx, cx - 15, baseY - 20 + bob, 30, 5, '#3b2516'); // spiked leather belt
-      px(fctx, cx - 4, baseY - 20 + bob, 8, 5, '#c9a24b');
-      // Boar head, snout, tusks, mane
-      px(fctx, cx - 11, baseY - 52 + bob, 22, 15, col);
-      px(fctx, cx - 12, baseY - 55 + bob, 16, 4, dark);
-      px(fctx, cx + 3, baseY - 46 + bob, 11, 7, sec);
-      px(fctx, cx + 9, baseY - 49 + bob, 3, 6, '#f7f2e8'); // tusk
-      px(fctx, cx + 13, baseY - 47 + bob, 2, 4, '#f7f2e8');
-      px(fctx, cx - 2, baseY - 48 + bob, 4, 2, '#ff3b30');
-      px(fctx, cx - 11, baseY - 13, 7, 13, dark);
-      px(fctx, cx + 4, baseY - 13, 7, 13, dark);
-      // Giant spiked iron hammer/mace
-      px(fctx, cx + 14 + lunge, baseY - 52 + bob, 4, 38, '#4a321c');
-      px(fctx, cx + 8 + lunge, baseY - 58 + bob, 16, 12, '#69727a');
-      px(fctx, cx + 10 + lunge, baseY - 58 + bob, 8, 4, '#adb7bf');
-      break;
-
-    case 'spider':
-      for (let i = 0; i < 4; i++) {
-        const ly = baseY - 19 + i * 3 + bob;
-        fctx.strokeStyle = dark;
-        fctx.lineWidth = 3.2;
-        fctx.beginPath();
-        fctx.moveTo(cx - 8, ly); fctx.lineTo(cx - 24, ly - 10); fctx.lineTo(cx - 28, baseY + 1);
-        fctx.moveTo(cx + 8, ly); fctx.lineTo(cx + 24, ly - 10); fctx.lineTo(cx + 28, baseY + 1);
-        fctx.stroke();
-      }
-      fctx.fillStyle = col;
-      fctx.beginPath(); fctx.ellipse(cx - 4, baseY - 23 + bob, 15, 12, 0, 0, Math.PI * 2); fctx.fill();
-      fctx.fillStyle = hi;
-      fctx.beginPath(); fctx.ellipse(cx - 7, baseY - 27 + bob, 7, 5, 0, 0, Math.PI * 2); fctx.fill();
-      px(fctx, cx + 5 + lunge * 0.5, baseY - 25 + bob, 12, 10, sec);
-      px(fctx, cx + 12 + lunge * 0.5, baseY - 23 + bob, 3, 2, '#ff3366');
-      px(fctx, cx + 12 + lunge * 0.5, baseY - 19 + bob, 3, 2, '#ff3366');
-      break;
-
-    case 'worm_boss':
-      // 触龙神 rising armored subterranean dragon-centipede
-      px(fctx, cx - 28, baseY - 9, 56, 12, '#3d2e20');
-      for (let s = 0; s < 6; s++) {
-        const wy = baseY - 16 - s * 9 + bob * 0.5;
-        const ww = 34 - s * 2.2;
-        px(fctx, cx - ww / 2 + Math.sin(s * 0.8) * 3, wy, ww, 11, s % 2 === 0 ? col : dark);
-        px(fctx, cx - ww / 2 + 4, wy + 2, ww - 10, 3, hi);
-      }
-      px(fctx, cx - 14 + lunge, baseY - 68, 28, 16, col);
-      px(fctx, cx - 20 + lunge, baseY - 62, 7, 10, sec);
-      px(fctx, cx + 13 + lunge, baseY - 62, 7, 10, sec);
-      px(fctx, cx - 6 + lunge, baseY - 63, 4, 3, '#a3ff57');
-      px(fctx, cx + 3 + lunge, baseY - 63, 4, 3, '#a3ff57');
-      break;
-
-    case 'altar_boss':
-      // 赤月恶魔 fleshy ancient demonic spire
-      fctx.fillStyle = dark;
-      fctx.beginPath(); fctx.ellipse(cx, baseY - 20, 32, 24, 0, 0, Math.PI * 2); fctx.fill();
-      fctx.fillStyle = col;
-      fctx.beginPath(); fctx.ellipse(cx, baseY - 26 + bob * 0.5, 25, 20, 0, 0, Math.PI * 2); fctx.fill();
-      for (let i = -22; i <= 22; i += 8) {
-        px(fctx, cx + i - 2, baseY - 50 + Math.abs(i) * 0.35, 5, 16, sec);
-      }
-      px(fctx, cx - 12, baseY - 30, 7, 4, '#ffd43b');
-      px(fctx, cx + 5, baseY - 30, 7, 4, '#ffd43b');
-      px(fctx, cx - 8, baseY - 19, 16, 6, '#1a0406');
-      break;
-
-    case 'summon_beast':
-      // Iconic 1.76 Taoist Divine Beast (麒麟神兽 - 青麟金鬃喷火瑞兽!)
-      // Subtle cyan-gold spirit halo behind beast
-      {
-        const g = ctx.createRadialGradient(cx, baseY - 24, 4, cx, baseY - 24, 28);
-        g.addColorStop(0, 'rgba(90,235,195,0.28)');
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        ctx.fillStyle = g;
-        ctx.fillRect(cx - 32, baseY - 56, 64, 60);
-      }
-      // Curved flame-tipped tail
-      fctx.strokeStyle = col; fctx.lineWidth = 5;
-      fctx.beginPath(); fctx.moveTo(cx - 18, baseY - 24 + bob); fctx.quadraticCurveTo(cx - 32, baseY - 34, cx - 26, baseY - 46 + bob); fctx.stroke();
-      px(fctx, cx - 30, baseY - 50 + bob, 7, 7, '#ff922b');
-      px(fctx, cx - 28, baseY - 48 + bob, 3, 3, '#fff3bf');
-      // Muscular scaled torso
-      px(fctx, cx - 19, baseY - 32 + bob, 38, 20, col);
-      px(fctx, cx - 15, baseY - 35 + bob, 28, 10, hi);
-      // Scaled dorsal ridge & fiery golden mane
-      for (let mx = -16; mx <= 12; mx += 6) {
-        px(fctx, cx + mx, baseY - 40 + bob, 5, 6, mx > 2 ? '#ff922b' : sec);
-      }
-      // Lion-dragon head, curved golden horns & blazing mane collar
-      px(fctx, cx + 8 + lunge * 0.5, baseY - 47 + bob, 18, 17, col);
-      px(fctx, cx + 10 + lunge * 0.5, baseY - 47 + bob, 10, 7, hi);
-      px(fctx, cx + 4 + lunge * 0.5, baseY - 48 + bob, 7, 16, '#ffd43b');
-      px(fctx, cx + 11 + lunge * 0.5, baseY - 56 + bob, 3, 10, '#ffe066'); // horn 1
-      px(fctx, cx + 16 + lunge * 0.5, baseY - 54 + bob, 3, 8, '#f59f00');  // horn 2
-      px(fctx, cx + 19 + lunge * 0.5, baseY - 42 + bob, 4, 3, '#ff4d22');  // glowing eye
-      px(fctx, cx + 22 + lunge * 0.5, baseY - 36 + bob, 5, 4, '#fff3bf');  // fangs
-      if (pose === 'attack') {
-        fctx.fillStyle = 'rgba(255,95,20,0.92)';
-        fctx.beginPath(); fctx.moveTo(cx + 26, baseY - 37); fctx.lineTo(cx + 45, baseY - 48); fctx.lineTo(cx + 45, baseY - 24); fctx.closePath(); fctx.fill();
-        fctx.fillStyle = 'rgba(255,224,102,0.92)';
-        fctx.beginPath(); fctx.moveTo(cx + 26, baseY - 37); fctx.lineTo(cx + 39, baseY - 42); fctx.lineTo(cx + 39, baseY - 31); fctx.closePath(); fctx.fill();
-      }
-      // Heavy clawed legs with golden ankle tufts
-      px(fctx, cx - 17, baseY - 14, 7, 14, dark);
-      px(fctx, cx - 6, baseY - 14, 7, 14, col);
-      px(fctx, cx + 6, baseY - 14, 7, 14, dark);
-      px(fctx, cx + 14, baseY - 14, 7, 14, col);
-      px(fctx, cx - 17, baseY - 5, 7, 3, sec);
-      px(fctx, cx + 14, baseY - 5, 7, 3, sec);
-      break;
-
-    default: {
-      // Zuma Statue / Zuma Guard / Zuma Archer / Zuma Leader / Woma / Bull King / Twin-Head Demon
-      const isBossHorn = archetype === 'bull_boss' || archetype === 'woma' || archetype === 'demon';
-      const isArcher = archetype === 'zuma_archer';
-      const bw = isBossHorn ? 32 : 23;
-      px(fctx, cx - bw / 2, baseY - 40 + bob, bw, 27, col);
-      px(fctx, cx - bw / 2 + 2, baseY - 38 + bob, bw * 0.5, 19, hi);
-      px(fctx, cx - bw / 2, baseY - 20 + bob, bw, 5, sec);
-      px(fctx, cx - bw / 2 - 5, baseY - 40 + bob, 7, 12, sec);
-      px(fctx, cx + bw / 2 - 2, baseY - 40 + bob, 7, 12, shadeHex(sec, 0.78));
-      if (archetype === 'demon') {
-        px(fctx, cx - 14, baseY - 56 + bob, 12, 14, col);
-        px(fctx, cx + 2, baseY - 56 + bob, 12, 14, col);
-        px(fctx, cx - 10, baseY - 51 + bob, 3, 2, '#ffd43b');
-        px(fctx, cx + 6, baseY - 51 + bob, 3, 2, '#ffd43b');
-      } else {
-        px(fctx, cx - 9, baseY - 55 + bob, 18, 15, col);
-        px(fctx, cx - 7, baseY - 54 + bob, 8, 10, hi);
-        px(fctx, cx - 5, baseY - 49 + bob, 3, 2, '#ff4d3b');
-        px(fctx, cx + 2, baseY - 49 + bob, 3, 2, '#ff4d3b');
-      }
-      if (isBossHorn) {
-        px(fctx, cx - 18, baseY - 64 + bob, 7, 12, '#efe5ce');
-        px(fctx, cx + 11, baseY - 64 + bob, 7, 12, '#d4c9b2');
-      }
-      px(fctx, cx - 10, baseY - 14, 8, 14, dark);
-      px(fctx, cx + 2, baseY - 14, 8, 14, dark);
-      if (isArcher) {
-        fctx.strokeStyle = '#c9a66b';
-        fctx.lineWidth = 3;
-        fctx.beginPath(); fctx.arc(cx + 13 + lunge, baseY - 31 + bob, 15, -1.1, 1.1); fctx.stroke();
-        fctx.strokeStyle = '#efe5ce'; fctx.lineWidth = 1;
-        fctx.beginPath(); fctx.moveTo(cx + 18 + lunge, baseY - 44 + bob); fctx.lineTo(cx + 18 + lunge, baseY - 18 + bob); fctx.stroke();
-      } else {
-        px(fctx, cx + bw / 2 + 2 + lunge, baseY - 56 + bob, 4, 42, '#4a321d');
-        px(fctx, cx + bw / 2 + 4 + lunge, baseY - 60 + bob, 14, 16, sec);
-        px(fctx, cx + bw / 2 + 5 + lunge, baseY - 60 + bob, 4, 14, '#fff2c2');
-      }
-      break;
-    }
-  }
-
-  fctx.restore();
-  const outlined = applyPixelOutline(fg, 12, 9, 7, 238);
-  ctx.drawImage(outlined, 0, 0);
-  registerCanvas(scene, key, c);
+  const canvas = renderMonsterCanvas(archetype, primary, secondary, pose, dir, tier);
+  registerCanvas(scene, key, canvas);
   return key;
 }
 
@@ -2611,6 +1971,8 @@ export function drawItemIconCanvas(iconKey: string, color: string): HTMLCanvasEl
 }
 
 export function getItemIconUrl(iconKey: string, color: string): string {
+  const v2Url = V2_ICON_URL_MAP[iconKey];
+  if (v2Url) return v2Url;
   const k = `${iconKey}_${color}`;
   const cached = itemIconDataUrlCache.get(k);
   if (cached) return cached;

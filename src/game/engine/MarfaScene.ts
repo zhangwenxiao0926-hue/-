@@ -35,17 +35,29 @@ import {
 } from '../systems/siegeTactics';
 import {
   bakeCoreTextures,
+  CHAR_ORIGIN_Y,
+  CHAR_WORLD_SCALE,
   CharPose,
   getCharacterTextureKey,
   getLootTextureKey,
   getMonsterTextureKey,
+  getNpcTextureKey,
   HelmetVisual,
+  MONSTER_BASE_WORLD_SCALE,
+  MONSTER_ORIGIN_Y,
+  MonsterPose,
+  NpcPose,
   TILE_H,
   TILE_W,
   WALL_TILE_H,
 } from '../systems/textures';
 import { audio } from '../systems/audio';
 import { resolveQuestHint } from '../systems/onboarding';
+import { AssetAtlasManager } from '../rendering/AssetAtlasManager';
+import { IsoMapRenderer } from '../rendering/IsoMapRenderer';
+import { CombatVfxSystem } from '../rendering/CombatVfxSystem';
+import { CameraController } from '../rendering/CameraController';
+import { LightingAndShadowPass } from '../rendering/LightingAndShadowPass';
 import { GameEngine, SceneBridge } from './GameEngine';
 
 interface MonsterEntity {
@@ -72,7 +84,13 @@ interface MonsterEntity {
   poisonDmg: number;
   paralyzedUntil: number;
   slowUntil: number;
+  dir: number;
   flipX: boolean;
+  lastMovedAt: number;
+  lastTint: number;
+  lastTexKey?: string;
+  lastFrame?: number;
+  lastFlipX?: boolean;
   sprite: Phaser.GameObjects.Image;
   nameText: Phaser.GameObjects.Text;
   hpBarBg: Phaser.GameObjects.Rectangle;
@@ -133,6 +151,8 @@ interface AiPlayerEntity {
   attackAnimUntil: number;
   castAnimUntil: number;
   walkPhase: number;
+  lastMovedAt: number;
+  headingRad: number;
   pkPoints: number;
   summonId?: string;
   lastTexKey: string;
@@ -146,6 +166,9 @@ interface AiPlayerEntity {
   lastTint: number;
   lastSX: number;
   lastSY: number;
+  lastIsV2?: boolean;
+  lastFrame?: number;
+  lastFlipX?: boolean;
   sprite: Phaser.GameObjects.Image;
   label: Phaser.GameObjects.Text;
   hpBg: Phaser.GameObjects.Rectangle;
@@ -169,6 +192,7 @@ interface AiSummonEntity {
   attackAnimUntil: number;
   hitFlashUntil: number;
   flipX: boolean;
+  lastMovedAt: number;
   lastTexKey: string;
   lastVis: boolean;
   lastHpW: number;
@@ -206,6 +230,7 @@ interface SummonEntity {
   attackAnimUntil: number;
   hitFlashUntil: number;
   flipX: boolean;
+  lastMovedAt: number;
   sprite: Phaser.GameObjects.Image;
   label: Phaser.GameObjects.Text;
   hpBg: Phaser.GameObjects.Rectangle;
@@ -253,6 +278,8 @@ interface NpcEntity {
   fullName: string;
   compactName: string;
   isCompactLabel: boolean;
+  dir: number;
+  baseScale: number;
   sprite: Phaser.GameObjects.Image;
   label: Phaser.GameObjects.Text;
   nextGuardStrikeAt: number;
@@ -303,6 +330,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
   private px = 26;
   private py = 26;
   private pDir = 4;
+  private pHeadingRad = Math.PI / 2;
+  private pLastMovedAt = 0;
   private pPath: GridPoint[] = [];
   private pRunning = false;
   private pWalkPhase = 0;
@@ -323,14 +352,17 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
   private playerHpBg!: Phaser.GameObjects.Rectangle;
   private playerHpFill!: Phaser.GameObjects.Rectangle;
   private playerShieldGfx!: Phaser.GameObjects.Graphics;
-  private playerCandleAura!: Phaser.GameObjects.Image;
   private clickMarker!: Phaser.GameObjects.Graphics;
   private questTargetRingGfx!: Phaser.GameObjects.Graphics;
   private targetRingGfx!: Phaser.GameObjects.Graphics;
   private hoverRingGfx!: Phaser.GameObjects.Graphics;
   private hoverCueText!: Phaser.GameObjects.Text;
   private vfxLayer!: Phaser.GameObjects.Graphics;
-  private darkOverlay!: Phaser.GameObjects.Rectangle;
+  private atlas!: AssetAtlasManager;
+  private mapRenderer!: IsoMapRenderer;
+  private vfxSys!: CombatVfxSystem;
+  private camCtrl!: CameraController;
+  private lightingPass!: LightingAndShadowPass;
   private hoveredEntity: { kind: 'npc' | 'monster' | 'ai' | 'gate' | 'loot'; id: string } | null = null;
   private suppressPointerUntil = 0;
   private lastHoverCheckAt = 0;
@@ -342,6 +374,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
 
   // Player label/HUD dirty-check caches
   private lastPlayerTexKey = '';
+  private lastPlayerV2Frame = -1;
+  private lastPlayerV2FlipX = false;
   private lastPlayerLabelText = '';
   private lastPlayerLabelColor = '';
   private lastPlayerGuildVisible = false;
@@ -364,6 +398,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
   private lastLootTickAt = 0;
   private lastProtectWarnAt = 0;
   private lastAmbientAnimAt = 0;
+  private currentEnvTint = 0xffffff;
   private activeVfxCount = 0;
   private fpsSmooth = 60;
   private lodLevel: 0 | 1 | 2 = 0;
@@ -387,8 +422,18 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     this.engine = data.engine;
   }
 
+  public preload() {
+    this.atlas = new AssetAtlasManager(this);
+    this.atlas.queuePreload();
+  }
+
   public create() {
     bakeCoreTextures(this);
+    if (!this.atlas) this.atlas = new AssetAtlasManager(this);
+    this.atlas.registerAnimations();
+    this.mapRenderer = new IsoMapRenderer(this, this.atlas);
+    this.vfxSys = new CombatVfxSystem(this, (gx, gy) => this.gridToScreen(gx, gy));
+    this.camCtrl = new CameraController(this.cameras.main);
 
     this.cameras.main.setBackgroundColor('#0b0907');
     this.input.mouse?.disableContextMenu();
@@ -414,20 +459,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       .setDepth(9500)
       .setVisible(false);
     this.playerShieldGfx = this.add.graphics().setDepth(500);
-    this.playerCandleAura = this.add
-      .image(0, 0, 'candle_aura')
-      .setBlendMode(Phaser.BlendModes.ADD)
-      .setDepth(45)
-      .setAlpha(0);
-
-    // Subtle dark atmosphere overlay fixed to screen for dungeons
-    const camW = Math.max(320, this.cameras.main?.width || window.innerWidth);
-    const camH = Math.max(240, this.cameras.main?.height || window.innerHeight);
-    this.darkOverlay = this.add
-      .rectangle(0, 0, camW + 64, camH + 64, 0x050406, 0)
-      .setOrigin(0, 0)
-      .setScrollFactor(0)
-      .setDepth(99995);
+    this.lightingPass = new LightingAndShadowPass(this);
 
     this.createPlayerVisuals();
     this.setupPointerInput();
@@ -455,7 +487,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const w = Math.max(320, gameSize.width || window.innerWidth);
     const h = Math.max(240, gameSize.height || window.innerHeight);
     this.cameras?.main?.setSize(w, h);
-    this.darkOverlay?.setSize(w + 64, h + 64);
+    this.lightingPass?.resize(w, h);
   }
 
   private onShutdown() {
@@ -481,6 +513,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       this.playerSummon.hpFill.destroy();
       this.playerSummon = null;
     }
+    this.vfxSys?.destroy();
+    this.lightingPass?.destroy();
     this.vfxGfxPool.forEach((g) => g.destroy());
     this.vfxGfxPool.length = 0;
     this.floatingTextPool.forEach((t) => t.destroy());
@@ -527,8 +561,27 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     return 100 + (gx + gy) * 10 + bias;
   }
 
+  private turnHeadingRad(currentRad: number, targetDx: number, targetDy: number, turnRate: number, dt: number): number {
+    if (Math.hypot(targetDx, targetDy) < 0.0001) return currentRad;
+    const targetRad = Math.atan2(targetDy, targetDx);
+    let diff = targetRad - currentRad;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const maxTurn = turnRate * dt;
+    if (Math.abs(diff) <= maxTurn) return targetRad;
+    return currentRad + Math.sign(diff) * maxTurn;
+  }
+
+  private envTintForSprite(spr: Phaser.GameObjects.Image) {
+    if (this.currentEnvTint === 0xffffff) spr.clearTint();
+    else spr.setTint(this.currentEnvTint);
+  }
+
   private createPlayerVisuals() {
-    this.playerSprite = this.add.image(0, 0, getCharacterTextureKey(this, 'warrior', 'male', 'cloth', 'wood', 4, 'idle')).setOrigin(0.5, 0.85);
+    this.playerSprite = this.add
+      .image(0, 0, getCharacterTextureKey(this, 'warrior', 'male', 'cloth', 'wood', 4, 'idle'))
+      .setOrigin(0.5, CHAR_ORIGIN_Y)
+      .setScale(CHAR_WORLD_SCALE);
     this.playerHpBg = this.add.rectangle(0, 0, 36, 4, 0x000000, 0.8).setOrigin(0.5, 0.5);
     this.playerHpFill = this.add.rectangle(0, 0, 34, 2, 0x3bd16f, 1).setOrigin(0, 0.5);
     this.playerLabel = this.add
@@ -657,91 +710,20 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     this.originX = cfg.height * (TILE_W / 2) + 200;
     this.originY = 200;
 
-    // Render isometric ground into 768x768 batched chunk textures + extruded 2.5D walls for depth sorting
-    const { width, height, tiles } = this.mapData;
-    const wallOriginY = (WALL_TILE_H - TILE_H / 2 - 2) / WALL_TILE_H;
-    const CHUNK_SIZE = 768;
-    const chunkCanvases = new Map<string, { cx: number; cy: number; canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D }>();
-    const texSourceCache = new Map<string, { src: CanvasImageSource; w: number; h: number }>();
-
-    const getChunk = (cx: number, cy: number) => {
-      const ck = `${cx}_${cy}`;
-      let rec = chunkCanvases.get(ck);
-      if (!rec) {
-        const canvas = document.createElement('canvas');
-        canvas.width = CHUNK_SIZE;
-        canvas.height = CHUNK_SIZE;
-        const ctx = canvas.getContext('2d')!;
-        rec = { cx, cy, canvas, ctx };
-        chunkCanvases.set(ck, rec);
-      }
-      return rec;
-    };
-
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const tk = tiles[y * width + x] as TileKind;
-        const v = Math.abs(x * 7 + y * 13 + x * y * 3) % 4;
-        const { sx, sy } = this.gridToScreen(x, y);
-        const isWall = tk === TileKind.CityWall || tk === TileKind.CaveWall;
-        let texKey = `tile_${tk}_${v}`;
-        if (cfg.theme === 'tomb') {
-          if (tk === TileKind.TempleFloor) texKey = `tile_tomb_floor_${v}`;
-          else if (tk === TileKind.CaveWall) texKey = `tile_tomb_wall_${v}`;
-        } else if (cfg.theme === 'zuma') {
-          if (tk === TileKind.TempleFloor) texKey = `tile_zuma_floor_${v}`;
-          else if (tk === TileKind.CaveWall) texKey = `tile_zuma_wall_${v}`;
-        } else if (tk === TileKind.CityWall) {
-          if (cfg.theme === 'town') texKey = `tile_biqi_wall_${v}`;
-          else if (cfg.theme === 'desert_town' || cfg.theme === 'sabuk') texKey = `tile_desert_wall_${v}`;
-        }
-
-        if (isWall) {
-          const img = this.add.image(sx, sy, texKey);
-          img.setOrigin(0.5, wallOriginY);
-          img.setDepth(this.depthFor(x, y, 2));
-          this.floorSprites.push(img);
-        } else {
-          let texInfo = texSourceCache.get(texKey);
-          if (!texInfo) {
-            const phTex = this.textures.get(texKey);
-            const src = phTex?.getSourceImage() as HTMLCanvasElement | HTMLImageElement | undefined;
-            if (src) {
-              const tw = (src as HTMLCanvasElement).width || TILE_W;
-              const th = (src as HTMLCanvasElement).height || TILE_H;
-              texInfo = { src, w: tw, h: th };
-              texSourceCache.set(texKey, texInfo);
-            }
-          }
-          if (texInfo) {
-            const left = sx - texInfo.w * 0.5;
-            const top = sy - texInfo.h * 0.5;
-            const cMinX = Math.floor(left / CHUNK_SIZE);
-            const cMaxX = Math.floor((left + texInfo.w - 0.01) / CHUNK_SIZE);
-            const cMinY = Math.floor(top / CHUNK_SIZE);
-            const cMaxY = Math.floor((top + texInfo.h - 0.01) / CHUNK_SIZE);
-            for (let cy = cMinY; cy <= cMaxY; cy++) {
-              for (let cx = cMinX; cx <= cMaxX; cx++) {
-                const chunk = getChunk(cx, cy);
-                chunk.ctx.drawImage(texInfo.src, left - cx * CHUNK_SIZE, top - cy * CHUNK_SIZE);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const batchId = ++this.groundChunkSerial;
-    for (const chunk of chunkCanvases.values()) {
-      const key = `gchunk_${cfg.id}_${batchId}_${chunk.cx}_${chunk.cy}`;
-      this.textures.addCanvas(key, chunk.canvas);
-      this.groundChunkKeys.push(key);
-      const img = this.add
-        .image(chunk.cx * CHUNK_SIZE, chunk.cy * CHUNK_SIZE, key)
-        .setOrigin(0, 0)
-        .setDepth(1);
-      this.floorSprites.push(img);
-    }
+    const { width, height } = this.mapData;
+    const rendered = this.mapRenderer.renderMap(
+      cfg,
+      this.mapData,
+      this.originX,
+      this.originY,
+      (gx, gy) => this.gridToScreen(gx, gy),
+      (gx, gy, bias) => this.depthFor(gx, gy, bias),
+      this.engine.siege.ownerGuildId
+    );
+    this.floorSprites = rendered.floorSprites;
+    this.groundChunkKeys = rendered.groundChunkKeys;
+    this.staticObjects = rendered.staticObjects;
+    this.occluders = rendered.occluders;
 
     // Sabuk destructible City Gate
     if (cfg.id === 'sabuk_city') {
@@ -770,81 +752,6 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         })
         .setOrigin(0.5, 1)
         .setDepth(9002);
-    }
-
-    // True 2.5D Isometric Buildings with front-corner depth sorting & auto roof occlusion fade
-    const isDesertRegion = cfg.theme === 'desert_town' || cfg.theme === 'sabuk' || cfg.theme === 'desert';
-    for (const b of cfg.buildings) {
-      const cx = b.x + b.w * 0.5;
-      const cy = b.y + b.h * 0.5;
-      const { sx, sy } = this.gridToScreen(cx, cy);
-      let bldgKey = `bldg_${b.style}`;
-      if (isDesertRegion && (b.style === 'house' || b.style === 'shop')) {
-        bldgKey = `bldg_desert_${b.style}`;
-      }
-      // Anchor depth near the building's front-center mass so walking south renders in front, walking north renders behind!
-      const bDepth = this.depthFor(b.x + b.w - 1.1, b.y + b.h - 1.1, 4);
-      const yOff = b.style === 'palace' ? 46 : b.style === 'tower' ? 22 : 34;
-      const img = this.add.image(sx, sy + yOff, bldgKey).setOrigin(0.5, 0.91).setDepth(bDepth);
-      const halfW = b.style === 'palace' ? 185 : b.style === 'tower' ? 62 : 108;
-      const topH = b.style === 'palace' ? 220 : b.style === 'tower' ? 155 : 138;
-      this.occluders.push({
-        img,
-        minSx: sx - halfW,
-        maxSx: sx + halfW,
-        minSy: sy + yOff - topH,
-        maxSy: sy + yOff - 12,
-        depth: bDepth,
-      });
-      const lbl = this.add
-        .text(sx, sy - (b.style === 'palace' ? 174 : b.style === 'tower' ? 128 : 102), b.label, {
-          fontFamily: 'SimSun, "Noto Serif SC", serif',
-          fontSize: b.style === 'palace' ? '15px' : '12px',
-          color: b.style === 'palace' ? '#ffd43b' : '#ecd9b2',
-          backgroundColor: 'rgba(18,12,8,0.72)',
-          padding: { x: 6, y: 2 },
-          stroke: '#000000',
-          strokeThickness: 2,
-        })
-        .setOrigin(0.5, 1)
-        .setDepth(8500);
-      this.staticObjects.push(img, lbl);
-    }
-
-    // Props (trees, rocks, banners, pillars, statues, wells, stalls, anvils, crates, lanterns, braziers)
-    for (const pr of this.mapData.props) {
-      const { sx, sy } = this.gridToScreen(pr.x, pr.y);
-      let key = `prop_${pr.kind}`;
-      if (pr.kind === 'banner') {
-        const owner = this.engine.siege.ownerGuildId;
-        key = cfg.isSiegeMap
-          ? owner === 'guild_kings'
-            ? 'prop_banner_blue'
-            : owner === 'guild_wargod'
-            ? 'prop_banner_gold'
-            : 'prop_banner_red'
-          : pr.bannerColor === '#b88628'
-          ? 'prop_banner_gold'
-          : 'prop_banner_red';
-      }
-      const pDepth = pr.kind === 'bones' ? 12 : this.depthFor(pr.x, pr.y, 1.5);
-      const img = this.add.image(sx, sy + 6, key).setOrigin(0.5, 92 / 108).setDepth(pDepth);
-      const isGiantGinkgo = pr.kind === 'tree_ginkgo' && cfg.id === 'ginkgo_valley' && pr.x === 26 && pr.y === 21;
-      if (isGiantGinkgo) {
-        img.setScale(1.85);
-      }
-      if (pr.kind === 'tree_pine' || pr.kind === 'tree_ginkgo' || pr.kind === 'pillar' || pr.kind === 'zuma_pillar' || pr.kind === 'tomb_pillar' || pr.kind === 'statue') {
-        const sc = isGiantGinkgo ? 1.85 : 1;
-        this.occluders.push({
-          img,
-          minSx: sx - 32 * sc,
-          maxSx: sx + 32 * sc,
-          minSy: sy - 76 * sc,
-          maxSy: sy - 4,
-          depth: pDepth,
-        });
-      }
-      this.staticObjects.push(img);
     }
 
     // Flickering torch & brazier glow halos + animated pixel flame tips
@@ -910,19 +817,28 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       this.portals.push({ def: p, sx, sy, sprite: spr, label: lbl });
     }
 
-    // NPCs
+    // NPCs (V2 illustrated raster NPCs + dedicated semi-realistic fallback portraits, calibrated scale & anchor)
+    const centerX = Math.floor(this.mapData.width / 2);
+    const centerY = Math.floor(this.mapData.height / 2);
     for (const n of cfg.npcs) {
       const { sx, sy } = this.gridToScreen(n.x, n.y);
-      const cls: PlayerClass = n.role === 'guard' || n.role === 'weapon' ? 'warrior' : n.role === 'book' || n.role === 'potion' ? 'mage' : 'taoist';
-      const armor: ArmorVisual = n.role === 'king' || n.role === 'sabuk_lord' ? 'god' : n.role === 'guard' ? 'epic' : 'heavy';
-      const wp: WeaponVisual = n.role === 'guard' ? 'blade' : n.role === 'king' || n.role === 'sabuk_lord' ? 'dragon' : 'none';
-      const tex = getCharacterTextureKey(this, cls, 'male', armor, wp, 4, 'idle');
-      const spr = this.add.image(sx, sy, tex).setOrigin(0.5, 0.85).setDepth(this.depthFor(n.x, n.y, 1));
-      if (n.role === 'king' || n.role === 'sabuk_lord') spr.setScale(1.18);
+      const npcDir = n.role === 'guard' || n.name.includes('雕像') ? 4 : getIsoDirection(centerX - n.x, centerY - n.y);
+      const tex = getNpcTextureKey(this, n.role, n.name, 'idle', npcDir);
+      const isV2Npc = tex.startsWith('v2_npc_');
+      const baseScale = isV2Npc
+        ? n.role === 'guard'
+          ? 0.285
+          : 0.27
+        : n.role === 'king' || n.role === 'sabuk_lord' || n.role === 'guard' || n.name.includes('雕像')
+        ? 0.68
+        : CHAR_WORLD_SCALE;
+      const originY = isV2Npc ? 0.95 : CHAR_ORIGIN_Y;
+      const spr = this.add.image(sx, sy, tex).setOrigin(0.5, originY).setScale(baseScale).setDepth(this.depthFor(n.x, n.y, 1));
       const fullName = `[NPC] ${n.name}\n<${n.title}>`;
       const compactName = `[NPC] ${n.name}`;
+      const labelY = sy - (n.role === 'king' || n.role === 'sabuk_lord' || n.name.includes('雕像') ? 68 : 62);
       const lbl = this.add
-        .text(sx, sy - 54, fullName, {
+        .text(sx, labelY, fullName, {
           fontFamily: 'SimSun, "Noto Serif SC", serif',
           fontSize: '11px',
           fontStyle: 'bold',
@@ -938,6 +854,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         fullName,
         compactName,
         isCompactLabel: false,
+        dir: npcDir,
+        baseScale,
         sprite: spr,
         label: lbl,
         nextGuardStrikeAt: 0,
@@ -954,6 +872,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const safePos = this.findNearestWalkable(spawnX, spawnY);
     this.px = safePos.x;
     this.py = safePos.y;
+    this.pLastMovedAt = 0;
     this.pPath = [];
     this.pTarget = null;
     this.engine.target = null;
@@ -969,30 +888,16 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       this.playerSummon.y = sp.y;
     }
 
-    // Regional retro atmospheric mood grading + player candle/lantern aura in dark dungeons
-    if (cfg.theme === 'tomb') {
-      this.darkOverlay.setFillStyle(0x160d07, 0.3);
-    } else if (cfg.theme === 'zuma') {
-      this.darkOverlay.setFillStyle(0x0b0e08, 0.34);
-    } else if (cfg.theme === 'redmoon') {
-      this.darkOverlay.setFillStyle(0x1b0508, 0.32);
-    } else if (cfg.isDark) {
-      this.darkOverlay.setFillStyle(0x050508, 0.36);
-    } else if (cfg.theme === 'sabuk') {
-      this.darkOverlay.setFillStyle(0x1a0e06, 0.11);
-    } else if (cfg.theme === 'desert_town' || cfg.theme === 'desert') {
-      this.darkOverlay.setFillStyle(0x24190a, 0.06);
-    } else {
-      this.darkOverlay.setFillStyle(0x050406, 0);
-    }
-    this.playerCandleAura.setAlpha(cfg.isDark ? 0.72 : 0);
+    // Coordinated terrain, architecture, NPC, monster & character atmospheric lighting
+    this.currentEnvTint = 0xffffff;
+    this.updateAtmosphericLighting(Date.now(), true);
 
     // Camera snap
     const worldW = (width + height) * (TILE_W / 2) + 400;
     const worldH = (width + height) * (TILE_H / 2) + 450;
     this.cameras.main.setBounds(-100, -100, worldW, worldH);
     const pScr = this.gridToScreen(this.px, this.py);
-    this.cameras.main.centerOn(pScr.sx, pScr.sy);
+    this.camCtrl.snapTo(pScr.sx, pScr.sy);
 
     // Play map BGM
     const track = this.engine.siege.active && cfg.isSiegeMap ? 'siege' : cfg.bgm;
@@ -1047,16 +952,78 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     }
   }
 
+  private getMonsterVisualConfig(cfg: MonsterConfig, texKey: string): { scale: number; originY: number } {
+    if (texKey === 'v2_orc_elite') {
+      return { scale: cfg.scale * 0.68, originY: 0.88 };
+    }
+    if (texKey === 'v2_mon_chicken') {
+      return { scale: cfg.scale * 0.23, originY: 0.94 };
+    }
+    if (texKey.startsWith('v2_mon_')) {
+      return { scale: cfg.scale * 0.28, originY: 0.94 };
+    }
+    return { scale: cfg.scale * MONSTER_BASE_WORLD_SCALE, originY: MONSTER_ORIGIN_Y };
+  }
+
+  private applyMonsterVisualPose(m: MonsterEntity, pose: MonsterPose, now = Date.now()) {
+    const useOrcV2 = m.cfg.archetype === 'orc_elite' && this.atlas?.hasTexture('v2_orc_elite');
+    if (useOrcV2) {
+      const animPhase = pose === 'move' ? now / 150 : pose === 'attack' ? now / 90 : 0;
+      const frameIdx = this.atlas.getOrcEliteFrameIndex(m.dir, pose, animPhase);
+      if (m.lastTexKey !== 'v2_orc_elite' || m.lastFrame !== frameIdx) {
+        m.lastTexKey = 'v2_orc_elite';
+        m.lastFrame = frameIdx;
+        m.sprite.setTexture('v2_orc_elite', frameIdx);
+      }
+      if (m.lastFlipX) {
+        m.lastFlipX = false;
+        m.sprite.setFlipX(false);
+      }
+      const vis = this.getMonsterVisualConfig(m.cfg, 'v2_orc_elite');
+      m.sprite.setOrigin(0.5, vis.originY).setScale(vis.scale);
+      return;
+    }
+
+    const tex = getMonsterTextureKey(this, m.cfg.archetype, m.cfg.primaryColor, m.cfg.secondaryColor, pose, m.flipX, m.cfg.tier);
+    const isV2Static = tex.startsWith('v2_mon_');
+    if (tex !== m.lastTexKey) {
+      m.lastTexKey = tex;
+      m.lastFrame = -1;
+      m.sprite.setTexture(tex);
+      const vis = this.getMonsterVisualConfig(m.cfg, tex);
+      m.sprite.setOrigin(0.5, vis.originY).setScale(vis.scale);
+    }
+    const wantFlip = isV2Static ? m.flipX : false;
+    if (wantFlip !== m.lastFlipX) {
+      m.lastFlipX = wantFlip;
+      m.sprite.setFlipX(wantFlip);
+    }
+  }
+
   private createMonsterEntity(cfg: MonsterConfig, x: number, y: number, isGmSpawn = false) {
     const { sx, sy } = this.gridToScreen(x, y);
-    const tex = getMonsterTextureKey(this, cfg.archetype, cfg.primaryColor, cfg.secondaryColor, 'idle', false);
-    const spr = this.add.image(sx, sy, tex).setOrigin(0.5, 0.84).setScale(cfg.scale);
+    const now = Date.now();
+    const bossRec = !isGmSpawn ? this.engine.getBossRecord(cfg.id, this.mapCfg.id) : undefined;
+    const startDead = Boolean(bossRec && bossRec.status === 'dead' && bossRec.respawnAt > now);
+    const initDir = 4;
+    const initFlip = Math.random() < 0.5;
+    const useOrcV2 = cfg.archetype === 'orc_elite' && this.atlas?.hasTexture('v2_orc_elite');
+    const initPose: MonsterPose = startDead ? 'dead' : 'idle';
+    const initTex = useOrcV2
+      ? 'v2_orc_elite'
+      : getMonsterTextureKey(this, cfg.archetype, cfg.primaryColor, cfg.secondaryColor, initPose, initFlip, cfg.tier);
+    const initFrame = useOrcV2 ? this.atlas.getOrcEliteFrameIndex(initDir, initPose, 0) : undefined;
+    const vis = this.getMonsterVisualConfig(cfg, initTex);
+    const spr = this.add.image(sx, sy, initTex, initFrame).setOrigin(0.5, vis.originY).setScale(vis.scale);
+    if (initTex.startsWith('v2_mon_')) spr.setFlipX(initFlip);
+    this.envTintForSprite(spr);
     const nameColor =
       cfg.tier === 'boss' ? '#ff7a66' : cfg.tier === 'elite' ? '#ffb04f' : cfg.aggressive ? '#f2d6a2' : '#d6d2c0';
     const tagPrefix =
       cfg.tier === 'boss' ? '[首领★] ' : cfg.tier === 'elite' ? '[精英◆] ' : cfg.aggressive ? '[攻] ' : '[中] ';
+    const labelOff = Math.round(58 * cfg.scale);
     const nameText = this.add
-      .text(sx, sy - 46 * cfg.scale, `${tagPrefix}${cfg.name}`, {
+      .text(sx, sy - labelOff, `${tagPrefix}${cfg.name}`, {
         fontFamily: 'SimSun, "Noto Serif SC", serif',
         fontSize: cfg.tier === 'boss' ? '13px' : cfg.tier === 'elite' ? '11.5px' : '11px',
         fontStyle: cfg.tier === 'boss' || cfg.tier === 'elite' ? 'bold' : 'normal',
@@ -1067,14 +1034,10 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       .setOrigin(0.5, 1)
       .setDepth(cfg.tier === 'boss' ? 8600 : cfg.tier === 'elite' ? 8420 : 8300);
     const barW = cfg.tier === 'boss' ? 56 : cfg.tier === 'elite' ? 44 : 32;
-    const hpBarBg = this.add.rectangle(sx, sy - 42 * cfg.scale, barW, 4, 0x000000, 0.82).setOrigin(0.5, 0.5).setDepth(8301).setVisible(cfg.tier === 'boss');
-    const hpBarFill = this.add.rectangle(sx - barW / 2 + 1, sy - 42 * cfg.scale, barW - 2, 2, 0xd9382e, 1).setOrigin(0, 0.5).setDepth(8302).setVisible(cfg.tier === 'boss');
+    const hpBarBg = this.add.rectangle(sx, sy - labelOff + 4, barW, 4, 0x000000, 0.82).setOrigin(0.5, 0.5).setDepth(8301).setVisible(cfg.tier === 'boss');
+    const hpBarFill = this.add.rectangle(sx - barW / 2 + 1, sy - labelOff + 4, barW - 2, 2, 0xd9382e, 1).setOrigin(0, 0.5).setDepth(8302).setVisible(cfg.tier === 'boss');
 
-    const now = Date.now();
-    const bossRec = !isGmSpawn ? this.engine.getBossRecord(cfg.id, this.mapCfg.id) : undefined;
-    const startDead = Boolean(bossRec && bossRec.status === 'dead' && bossRec.respawnAt > now);
     if (startDead) {
-      spr.setTexture(getMonsterTextureKey(this, cfg.archetype, cfg.primaryColor, cfg.secondaryColor, 'dead', false));
       spr.setAlpha(0.32);
       nameText.setVisible(false);
       hpBarBg.setVisible(false);
@@ -1105,7 +1068,13 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       poisonDmg: 0,
       paralyzedUntil: 0,
       slowUntil: 0,
-      flipX: Math.random() < 0.5,
+      dir: initDir,
+      flipX: initFlip,
+      lastMovedAt: 0,
+      lastTint: 0,
+      lastTexKey: initTex,
+      lastFrame: initFrame ?? -1,
+      lastFlipX: initTex.startsWith('v2_mon_') ? initFlip : false,
       sprite: spr,
       nameText,
       hpBarBg,
@@ -1352,7 +1321,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     this.prebakeQueue.length = 0;
     const seenCombo = new Set<string>();
     const dirs = [4, 0, 2, 6, 3, 5, 1, 7];
-    const poses: CharPose[] = ['walk0', 'walk1', 'attack', 'cast', 'dead'];
+    const poses: CharPose[] = ['idle1', 'walk0', 'walk1', 'walk2', 'walk3', 'attack', 'cast', 'dead'];
     for (const a of this.aiPlayers) {
       const ck = `${a.playerClass}_${a.gender}_${a.armor}_${a.weapon}_${a.helmet}_${a.guildColor}`;
       if (seenCombo.has(ck)) continue;
@@ -1423,14 +1392,20 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const { sx, sy } = this.gridToScreen(x, y);
     const rsx = Math.round(sx);
     const rsy = Math.round(sy);
-    const tex = getCharacterTextureKey(this, cls, gender, armor, weapon, 4, 'idle', gColor, helmet);
-    const sprite = this.add.image(rsx, rsy, tex).setOrigin(0.5, 74 / 88);
-    if (isLeader) sprite.setScale(1.07);
+    const v2Sheet = this.atlas?.resolvePlayerCharSheet(cls, armor, weapon);
+    const initV2Spec = v2Sheet ? this.atlas.getChar4x4Frame(v2Sheet, 4, false) : null;
+    const tex = v2Sheet || getCharacterTextureKey(this, cls, gender, armor, weapon, 4, 'idle', gColor, helmet);
+    const sprite = this.add
+      .image(rsx, rsy, tex, initV2Spec ? initV2Spec.frame : undefined)
+      .setOrigin(0.5, v2Sheet ? 0.89 : CHAR_ORIGIN_Y)
+      .setScale(v2Sheet ? (isLeader ? 0.334 : 0.315) : isLeader ? CHAR_WORLD_SCALE * 1.06 : CHAR_WORLD_SCALE);
+    if (initV2Spec?.flipX) sprite.setFlipX(true);
+    this.envTintForSprite(sprite);
     const relTag = this.getInitialAiRelationTag(gId);
     const labelText = isLeader ? `★[${relTag}·首领·${gBanner}] ${name}` : `[${relTag}·${gBanner}] ${name}`;
     const labelColor = isLeader ? (relTag === '敌' ? '#ff9f43' : '#ffd43b') : relTag === '友' ? '#7ce8a8' : relTag === '敌' ? '#ff7676' : gColor;
     const label = this.add
-      .text(rsx, rsy - (isLeader ? 55 : 50), labelText, {
+      .text(rsx, rsy - (isLeader ? 64 : 59), labelText, {
         fontFamily: 'SimSun, "Noto Serif SC", serif',
         fontSize: isLeader ? '11.5px' : '10.5px',
         fontStyle: isLeader ? 'bold' : 'normal',
@@ -1441,9 +1416,9 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       .setOrigin(0.5, 1)
       .setDepth(isLeader ? 8520 : 8250);
     const barW = isLeader ? 36 : 28;
-    const hpBg = this.add.rectangle(rsx, rsy - 46, barW, isLeader ? 4 : 3, 0x000000, 0.82).setOrigin(0.5, 0.5).setDepth(8251);
+    const hpBg = this.add.rectangle(rsx, rsy - 54, barW, isLeader ? 4 : 3, 0x000000, 0.82).setOrigin(0.5, 0.5).setDepth(8251);
     const hpFill = this.add
-      .rectangle(rsx - (barW - 2) / 2, rsy - 46, barW - 2, isLeader ? 2.5 : 2, gColorInt, 1)
+      .rectangle(rsx - (barW - 2) / 2, rsy - 54, barW - 2, isLeader ? 2.5 : 2, gColorInt, 1)
       .setOrigin(0, 0.5)
       .setDepth(8252);
 
@@ -1503,6 +1478,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       attackAnimUntil: 0,
       castAnimUntil: 0,
       walkPhase: Math.random() * 10,
+      lastMovedAt: 0,
+      headingRad: Math.PI / 2,
       pkPoints: 0,
       lastTexKey: tex,
       guildColorInt: gColorInt,
@@ -1515,6 +1492,9 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       lastTint: 0,
       lastSX: rsx,
       lastSY: rsy,
+      lastIsV2: Boolean(v2Sheet),
+      lastFrame: initV2Spec ? initV2Spec.frame : -1,
+      lastFlipX: Boolean(initV2Spec?.flipX),
       sprite,
       label,
       hpBg,
@@ -1640,12 +1620,12 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     | { kind: 'ai'; ai: AiPlayerEntity }
     | { kind: 'loot'; loot: LootEntity }
     | { kind: 'ground' } {
-    // 1. NPCs (exact visual bounds; skipped if holding Shift for forced attack)
+    // 1. NPCs (exact anatomical bounds; skipped if holding Shift for forced attack)
     if (!shiftAttack) {
       let bestNpc: NpcEntity | null = null;
       let bestScore = Infinity;
       for (const n of this.npcs) {
-        const d = this.hitTestSpriteBox(wx, wy, n.sprite, 0.44, 0.86, 0.14, 7, 5, 20);
+        const d = this.hitTestSpriteBox(wx, wy, n.sprite, 0.28, 0.82, 0.12, 7, 5, 20);
         if (d !== null && d < bestScore) {
           bestScore = d;
           bestNpc = n;
@@ -1660,7 +1640,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     let bestMDist = Infinity;
     for (const m of this.monsters) {
       if (m.state === 'dead' || !m.sprite.visible) continue;
-      const d = this.hitTestSpriteBox(wx, wy, m.sprite, 0.45, 0.86, 0.14, 7, 5, 20);
+      const d = this.hitTestSpriteBox(wx, wy, m.sprite, 0.34, 0.82, 0.12, 7, 5, 20);
       if (d === null) continue;
       const depth = m.sprite.depth;
       if (depth > bestMDepth + 6 || (Math.abs(depth - bestMDepth) <= 6 && d < bestMDist)) {
@@ -1680,13 +1660,13 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       }
     }
 
-    // 4. AI Players (exact visual bounds, front-most wins)
+    // 4. AI Players (exact anatomical bounds, front-most wins)
     let bestAi: AiPlayerEntity | null = null;
     let bestAiDepth = -Infinity;
     let bestAiDist = Infinity;
     for (const a of this.aiPlayers) {
       if (a.state === 'dead' || !a.sprite.visible) continue;
-      const d = this.hitTestSpriteBox(wx, wy, a.sprite, 0.42, 0.85, 0.14, 6, 4, 18);
+      const d = this.hitTestSpriteBox(wx, wy, a.sprite, 0.28, 0.82, 0.12, 6, 4, 18);
       if (d === null) continue;
       const depth = a.sprite.depth;
       if (depth > bestAiDepth + 6 || (Math.abs(depth - bestAiDepth) <= 6 && d < bestAiDist)) {
@@ -1972,7 +1952,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         m.poisonUntil = 0;
         m.paralyzedUntil = 0;
         m.sprite.setAlpha(1);
-        m.sprite.setTexture(getMonsterTextureKey(this, m.cfg.archetype, m.cfg.primaryColor, m.cfg.secondaryColor, 'idle', m.flipX));
+        this.applyMonsterVisualPose(m, 'idle');
+        this.envTintForSprite(m.sprite);
         m.nameText.setVisible(true);
         if (m.cfg.tier === 'boss') {
           m.hpBarBg.setVisible(true);
@@ -2558,7 +2539,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       if (skillId === 'war_fire') {
         audio.playFireSlash();
         this.spawnFireSlashVfx(this.px, this.py, aim.tx, aim.ty);
-        this.cameras.main.shake(110, 0.0032);
+        this.camCtrl?.triggerImpulse(4.2, 160);
         this.showFloatingText('烈火剑法!', '#ff853b');
       } else {
         const color = skillId === 'war_cisha' ? 0xffe066 : 0xff7b54;
@@ -2634,11 +2615,13 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       isBeast ? '#3a8c7a' : '#dcd6c8',
       isBeast ? '#ffd43b' : '#7a7265',
       'idle',
-      false
+      false,
+      isBeast ? 'elite' : 'normal'
     );
-    const sprite = this.add.image(sx, sy, tex).setOrigin(0.5, 0.85).setScale(isBeast ? 1.24 : 1.0);
+    const sprite = this.add.image(sx, sy, tex).setOrigin(0.5, MONSTER_ORIGIN_Y).setScale(isBeast ? 1.04 : 0.86);
+    this.envTintForSprite(sprite);
     const label = this.add
-      .text(sx, sy - 50, `${this.engine.player.name}的${isBeast ? '神兽' : '骷髅'}(Lv.${skLv})`, {
+      .text(sx, sy - 58, `${this.engine.player.name}的${isBeast ? '神兽' : '骷髅'}(Lv.${skLv})`, {
         fontFamily: 'SimSun, "Noto Serif SC", serif',
         fontSize: '10px',
         color: '#66f0c2',
@@ -2647,8 +2630,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       })
       .setOrigin(0.5, 1)
       .setDepth(8280);
-    const hpBg = this.add.rectangle(sx, sy - 46, 36, 4, 0x000000, 0.8).setDepth(8281);
-    const hpFill = this.add.rectangle(sx - 17, sy - 46, 34, 2, 0x4be0a0, 1).setOrigin(0, 0.5).setDepth(8282);
+    const hpBg = this.add.rectangle(sx, sy - 54, 36, 4, 0x000000, 0.8).setDepth(8281);
+    const hpFill = this.add.rectangle(sx - 17, sy - 54, 34, 2, 0x4be0a0, 1).setOrigin(0, 0.5).setDepth(8282);
     this.playerSummon = {
       id: genUid('sum'),
       owner: 'player',
@@ -2665,6 +2648,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       attackAnimUntil: 0,
       hitFlashUntil: 0,
       flipX: false,
+      lastMovedAt: 0,
       sprite,
       label,
       hpBg,
@@ -2694,7 +2678,10 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const paralyzeProc = stats.activeEffects.includes('paralyze') && Math.random() < 0.12;
 
     if (target.mon) {
-      this.pDir = getIsoDirection(target.mon.x - this.px, target.mon.y - this.py);
+      const adx = target.mon.x - this.px;
+      const ady = target.mon.y - this.py;
+      this.pHeadingRad = Math.atan2(ady, adx);
+      this.pDir = getIsoDirection(adx, ady);
       this.spawnSlashVfx(this.px, this.py, target.mon.x, target.mon.y, 0xe8d5b0, 3);
       this.damageMonster(target.mon, dmg, 'physical', 'player', 'player');
       if (paralyzeProc) {
@@ -2707,7 +2694,10 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         this.pTarget = null;
         return;
       }
-      this.pDir = getIsoDirection(target.ai.x - this.px, target.ai.y - this.py);
+      const adx = target.ai.x - this.px;
+      const ady = target.ai.y - this.py;
+      this.pHeadingRad = Math.atan2(ady, adx);
+      this.pDir = getIsoDirection(adx, ady);
       this.spawnSlashVfx(this.px, this.py, target.ai.x, target.ai.y, 0xe8d5b0, 3);
       this.damageAiPlayer(target.ai, dmg, 'physical', 'player');
       if (paralyzeProc) {
@@ -2715,7 +2705,10 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         this.showFloatingText('麻痹!', '#ffd43b', target.ai.x, target.ai.y, 12);
       }
     } else if (target.kind === 'gate') {
-      this.pDir = getIsoDirection(36 - this.px, 42 - this.py);
+      const adx = 36 - this.px;
+      const ady = 42 - this.py;
+      this.pHeadingRad = Math.atan2(ady, adx);
+      this.pDir = getIsoDirection(adx, ady);
       this.spawnSlashVfx(this.px, this.py, 36, 42, 0xffa94d, 4);
       this.hitSabukGate(dmg, this.engine.player.name);
     }
@@ -2832,8 +2825,9 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     m.hpBarBg.setVisible(false);
     m.hpBarFill.setVisible(false);
     m.nameText.setVisible(false);
-    m.sprite.setTexture(getMonsterTextureKey(this, m.cfg.archetype, m.cfg.primaryColor, m.cfg.secondaryColor, 'dead', m.flipX));
-    m.sprite.setAlpha(0.65);
+    this.applyMonsterVisualPose(m, 'dead', now);
+    m.sprite.setAlpha(m.lastTexKey?.startsWith('v2_mon_') ? 0.42 : 0.68);
+    this.envTintForSprite(m.sprite);
 
     if (this.pTarget?.id === m.id) {
       this.pTarget = null;
@@ -3057,7 +3051,17 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       a.respawnAt = now + (this.mapCfg.isSiegeMap ? 7500 + Math.random() * 2500 : 18000);
       const deadKey = getCharacterTextureKey(this, a.playerClass, a.gender, a.armor, a.weapon, a.dir, 'dead', a.guildColor, a.helmet);
       a.lastTexKey = deadKey;
-      a.sprite.setTexture(deadKey).clearTint();
+      a.lastIsV2 = false;
+      a.lastFrame = -1;
+      if (a.lastFlipX) {
+        a.lastFlipX = false;
+        a.sprite.setFlipX(false);
+      }
+      a.sprite
+        .setTexture(deadKey)
+        .setOrigin(0.5, CHAR_ORIGIN_Y)
+        .setScale(a.isLeader ? CHAR_WORLD_SCALE * 1.06 : CHAR_WORLD_SCALE);
+      this.envTintForSprite(a.sprite);
       a.hpBg.setVisible(false);
       a.hpFill.setVisible(false);
 
@@ -3409,366 +3413,55 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
   }
 
   private spawnSlashVfx(x1: number, y1: number, x2: number, y2: number, color: number, width: number) {
-    const p1 = this.gridToScreen(x1, y1);
-    const p2 = this.gridToScreen(x2, y2);
-    const g = this.acquireVfxGfx(95000);
-    g.lineStyle(width + 3, color, 0.35);
-    g.beginPath(); g.moveTo(p1.sx, p1.sy - 26); g.lineTo(p2.sx, p2.sy - 22); g.strokePath();
-    g.lineStyle(width, color, 0.94);
-    g.beginPath(); g.moveTo(p1.sx, p1.sy - 26); g.lineTo(p2.sx, p2.sy - 22); g.strokePath();
-    g.lineStyle(Math.max(1.5, width * 0.4), 0xffffff, 0.95);
-    g.beginPath(); g.moveTo(p1.sx, p1.sy - 26); g.lineTo(p2.sx, p2.sy - 22); g.strokePath();
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      alpha: 0,
-      duration: 220,
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnSlash(x1, y1, x2, y2, color, width);
   }
 
   /** Classic 1.76 烈火剑法: blazing golden-crimson sword-spirit pillar + flame arc + sparks */
   private spawnFireSlashVfx(x1: number, y1: number, x2: number, y2: number) {
-    const p1 = this.gridToScreen(x1, y1);
-    const p2 = this.gridToScreen(x2, y2);
-    const g = this.acquireVfxGfx(96200, 0, 0, true);
-    const ang = Math.atan2(p2.sy - p1.sy, p2.sx - p1.sx);
-
-    // Rising blazing fire-sword pillar over warrior & target
-    for (const pt of [p1, p2]) {
-      g.fillStyle(0xd9380f, 0.48);
-      g.fillTriangle(pt.sx, pt.sy - 96, pt.sx - 18, pt.sy, pt.sx + 18, pt.sy);
-      g.fillStyle(0xff922b, 0.72);
-      g.fillTriangle(pt.sx, pt.sy - 74, pt.sx - 11, pt.sy - 2, pt.sx + 11, pt.sy - 2);
-      g.fillStyle(0xfff3bf, 0.9);
-      g.fillTriangle(pt.sx, pt.sy - 48, pt.sx - 5, pt.sy - 6, pt.sx + 5, pt.sy - 6);
-    }
-
-    // Sweeping fiery crescent arc
-    g.lineStyle(14, 0xd9320a, 0.6);
-    g.beginPath();
-    g.arc(p1.sx, p1.sy - 24, 48, ang - 1.15, ang + 1.15, false);
-    g.strokePath();
-    g.lineStyle(7, 0xff9f2e, 0.92);
-    g.beginPath();
-    g.arc(p1.sx, p1.sy - 24, 48, ang - 1.05, ang + 1.05, false);
-    g.strokePath();
-    g.lineStyle(2.5, 0xfff8d6, 1);
-    g.beginPath();
-    g.arc(p1.sx, p1.sy - 24, 50, ang - 0.85, ang + 0.85, false);
-    g.strokePath();
-
-    // Scorched ground flash + ember sparks
-    g.fillStyle(0xff6b22, 0.45);
-    g.fillEllipse(p2.sx, p2.sy - 4, 72, 36);
-    for (let i = 0; i < 12; i++) {
-      const ea = Math.random() * Math.PI * 2;
-      const er = 14 + Math.random() * 34;
-      g.fillStyle(i % 2 === 0 ? 0xffe066 : 0xff5722, 0.95);
-      g.fillRect(p2.sx + Math.cos(ea) * er, p2.sy - 18 + Math.sin(ea) * er * 0.55 - Math.random() * 26, 3, 3);
-    }
-
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      alpha: 0,
-      y: -10,
-      duration: 380,
-      ease: 'Cubic.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnFireSlash(x1, y1, x2, y2);
   }
 
   /** Classic 1.76 半月弯刀: wide sweeping icy-blue warrior crescent wave */
   private spawnHalfMoonVfx(gx: number, gy: number, dir: number) {
-    const p = this.gridToScreen(gx, gy);
-    const g = this.acquireVfxGfx(95200, p.sx, p.sy - 22, true);
-    const baseAng = ((dir - 2) / 8) * Math.PI * 2;
-    g.lineStyle(12, 0x4dabf7, 0.52);
-    g.beginPath(); g.arc(0, 0, 56, baseAng - 1.65, baseAng + 1.65); g.strokePath();
-    g.lineStyle(5, 0xa5f3fc, 0.92);
-    g.beginPath(); g.arc(0, 0, 56, baseAng - 1.5, baseAng + 1.5); g.strokePath();
-    g.lineStyle(2, 0xffffff, 1);
-    g.beginPath(); g.arc(0, 0, 58, baseAng - 1.2, baseAng + 1.2); g.strokePath();
-    g.setScale(0.7, 0.42);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      scaleX: 1.25,
-      scaleY: 0.68,
-      alpha: 0,
-      duration: 280,
-      ease: 'Cubic.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnHalfMoon(gx, gy, dir);
   }
 
   private spawnRingVfx(gx: number, gy: number, color: number, maxR: number) {
-    const p = this.gridToScreen(gx, gy);
-    const g = this.acquireVfxGfx(94000, p.sx, p.sy - 8, true);
-    g.lineStyle(4, color, 0.85);
-    g.strokeEllipse(0, 0, maxR * 1.45, maxR * 0.74);
-    g.lineStyle(1.5, 0xffffff, 0.7);
-    g.strokeEllipse(0, 0, maxR * 1.2, maxR * 0.6);
-    g.fillStyle(color, 0.18);
-    g.fillEllipse(0, 0, maxR * 1.45, maxR * 0.74);
-    g.setScale(0.35);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      scaleX: 1.18,
-      scaleY: 1.18,
-      alpha: 0,
-      duration: 380,
-      ease: 'Cubic.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnRing(gx, gy, color, maxR);
   }
 
   /** Classic 1.76 雷电术: dramatic forked celestial bolt + violet-blue corona + ground shock ring */
   private spawnLightningVfx(gx: number, gy: number) {
-    const p = this.gridToScreen(gx, gy);
-    const g = this.acquireVfxGfx(96500, 0, 0, true);
-    let prevX = p.sx;
-    let prevY = p.sy - 255;
-    let fork3X = prevX, fork3Y = prevY;
-    let fork6X = prevX, fork6Y = prevY;
-    const ptsX: number[] = [prevX];
-    const ptsY: number[] = [prevY];
-    for (let i = 1; i <= 9; i++) {
-      const px = p.sx + (i === 9 ? 0 : (Math.random() - 0.5) * 30);
-      const py = p.sy - 255 + (i / 9) * 246;
-      ptsX.push(px);
-      ptsY.push(py);
-      if (i === 3) { fork3X = px; fork3Y = py; }
-      if (i === 6) { fork6X = px; fork6Y = py; }
-    }
-    // Outer violet-blue electric glow
-    g.lineStyle(11, 0x5c7cfa, 0.34);
-    g.beginPath(); g.moveTo(ptsX[0], ptsY[0]);
-    for (let i = 1; i < ptsX.length; i++) g.lineTo(ptsX[i], ptsY[i]);
-    g.strokePath();
-    // Mid bright sky-blue bolt
-    g.lineStyle(5, 0x74c0fc, 0.92);
-    g.beginPath(); g.moveTo(ptsX[0], ptsY[0]);
-    for (let i = 1; i < ptsX.length; i++) g.lineTo(ptsX[i], ptsY[i]);
-    g.strokePath();
-    // Blinding white core
-    g.lineStyle(2, 0xffffff, 1);
-    g.beginPath(); g.moveTo(ptsX[0], ptsY[0]);
-    for (let i = 1; i < ptsX.length; i++) g.lineTo(ptsX[i], ptsY[i]);
-    g.strokePath();
-    // Two jagged secondary side forks
-    g.lineStyle(2, 0xa5d8ff, 0.85);
-    g.beginPath();
-    g.moveTo(fork3X, fork3Y);
-    g.lineTo(fork3X - 18, fork3Y + 20);
-    g.lineTo(fork3X - 30, fork3Y + 42);
-    g.moveTo(fork6X, fork6Y);
-    g.lineTo(fork6X + 18, fork6Y + 20);
-    g.lineTo(fork6X + 30, fork6Y + 42);
-    g.strokePath();
-    // Ground impact corona & radial lightning arcs
-    g.fillStyle(0x99e9f2, 0.55);
-    g.fillEllipse(p.sx, p.sy - 5, 62, 30);
-    g.lineStyle(2.5, 0xffffff, 0.9);
-    g.strokeEllipse(p.sx, p.sy - 5, 48, 23);
-    g.fillStyle(0xffffff, 0.88);
-    g.fillEllipse(p.sx, p.sy - 6, 22, 11);
-
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      alpha: { from: 1, to: 0 },
-      duration: 310,
-      ease: 'Quad.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnLightning(gx, gy);
   }
 
   /** Classic 1.76 冰咆哮: swirling multi-tier blizzard cyclone + crystalline ice shards */
   private spawnIceRoarVfx(gx: number, gy: number, radius: number) {
-    const p = this.gridToScreen(gx, gy);
-    const g = this.acquireVfxGfx(95800, p.sx, p.sy - 12, true);
-    const r = radius * 34;
-
-    // Ground frosted mist disc
-    g.fillStyle(0x4dabf7, 0.24);
-    g.fillEllipse(0, 4, r * 2.1, r * 1.05);
-    // Triple rising cyclone spiral rings
-    for (let tier = 0; tier < 3; tier++) {
-      const ty = -tier * 22;
-      const tr = r * (1.0 - tier * 0.16);
-      g.lineStyle(3.5 - tier * 0.7, tier === 2 ? 0xffffff : 0xa5f3fc, 0.88 - tier * 0.15);
-      g.strokeEllipse(0, ty, tr * 1.9, tr * 0.9);
-      g.fillStyle(0xd0ebff, 0.12);
-      g.fillEllipse(0, ty, tr * 1.7, tr * 0.8);
-    }
-    // Jagged ice spikes erupting in vortex ring
-    for (let i = 0; i < 14; i++) {
-      const a = (i / 14) * Math.PI * 2;
-      const dist = r * (0.35 + (i % 3) * 0.24);
-      const sx = Math.cos(a) * dist;
-      const sy = Math.sin(a) * dist * 0.48 - (i % 3) * 14;
-      const sh = 18 + (i % 3) * 10;
-      g.fillStyle(i % 2 === 0 ? 0xe7f5ff : 0x74c0fc, 0.92);
-      g.fillTriangle(sx, sy - sh, sx - 6, sy + 2, sx + 6, sy + 2);
-      g.fillStyle(0xffffff, 0.95);
-      g.fillTriangle(sx, sy - sh, sx - 2, sy + 1, sx + 1, sy + 1);
-    }
-
-    this.activeVfxCount++;
-    g.setScale(0.65);
-    this.tweens.add({
-      targets: g,
-      scaleX: 1.24,
-      scaleY: 1.24,
-      y: p.sy - 26,
-      alpha: 0,
-      duration: 540,
-      ease: 'Cubic.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnIceRoar(gx, gy, radius);
   }
 
   /** Classic 1.76 施毒术: billowing toxic green & red armor-shredding vapor cloud */
   private spawnPoisonCloudVfx(gx: number, gy: number) {
-    const p = this.gridToScreen(gx, gy);
-    const g = this.acquireVfxGfx(95600, p.sx, p.sy - 18, false);
-    const puffs = [
-      [-16, 4, 15, 0x37b24d],
-      [15, 2, 14, 0x2f9e44],
-      [0, -10, 18, 0x51cf66],
-      [-8, -18, 12, 0x94d82d],
-      [10, -14, 11, 0xc92a2a],
-      [0, 6, 13, 0x40c057],
-    ];
-    for (const [ox, oy, rad, col] of puffs) {
-      g.fillStyle(col, 0.42);
-      g.fillCircle(ox, oy, rad);
-      g.fillStyle(0xb2f2bb, 0.22);
-      g.fillCircle(ox - 3, oy - 3, rad * 0.45);
-    }
-    g.lineStyle(2, 0x8ce99a, 0.72);
-    g.strokeEllipse(0, 10, 56, 26);
-    g.setScale(0.45);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      scaleX: 1.38,
-      scaleY: 1.38,
-      y: p.sy - 34,
-      alpha: 0,
-      duration: 620,
-      ease: 'Quad.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnPoisonCloud(gx, gy);
   }
 
   /** Classic 1.76 灵魂火符: spinning glowing Taoist yellow paper talisman */
   private spawnTalismanVfx(x1: number, y1: number, x2: number, y2: number) {
-    const p1 = this.gridToScreen(x1, y1);
-    const p2 = this.gridToScreen(x2, y2);
-    const g = this.acquireVfxGfx(95600, p1.sx, p1.sy - 28, false);
-    g.fillStyle(0xffe066, 0.38);
-    g.fillCircle(0, 0, 11);
-    g.fillStyle(0xf2c94c, 1);
-    g.fillRect(-5, -7, 10, 14);
-    g.lineStyle(1, 0x8c5a14, 1);
-    g.strokeRect(-5, -7, 10, 14);
-    g.fillStyle(0xc92a2a, 0.95);
-    g.fillRect(-2, -4, 4, 8);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      x: p2.sx,
-      y: p2.sy - 22,
-      rotation: Math.PI * 3,
-      duration: 240,
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnTalisman(x1, y1, x2, y2);
   }
 
   /** Classic 1.76 召唤神兽 / 召唤骷髅: Taoist Bagua summoning seal + rising pillar of spirit light */
   private spawnSummonSealVfx(gx: number, gy: number, isBeast: boolean) {
-    const p = this.gridToScreen(gx, gy);
-    const col = isBeast ? 0x38d9a9 : 0xdee2e6;
-    const gold = isBeast ? 0xffd43b : 0xa5d8ff;
-    const g = this.acquireVfxGfx(95900, p.sx, p.sy - 4, true);
-
-    g.fillStyle(col, 0.32);
-    g.fillRect(-26, -120, 52, 120);
-    g.fillStyle(gold, 0.42);
-    g.fillRect(-12, -140, 24, 140);
-    g.lineStyle(3, gold, 0.92);
-    g.strokeEllipse(0, 0, 88, 44);
-    g.lineStyle(2, col, 0.88);
-    g.strokeEllipse(0, 0, 62, 31);
-    g.beginPath();
-    for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * Math.PI * 2;
-      const sx = Math.cos(a) * 44;
-      const sy = Math.sin(a) * 22;
-      if (i === 0) g.moveTo(sx, sy); else g.lineTo(sx, sy);
-    }
-    g.closePath();
-    g.strokePath();
-
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      alpha: 0,
-      scaleX: 1.25,
-      scaleY: 1.12,
-      duration: 720,
-      ease: 'Cubic.easeOut',
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnSummonSeal(gx, gy, isBeast);
   }
 
   /** Roaring directional flame-cone breath for Taoist Qilin Divine Beast (神兽喷火) */
   private spawnDragonBreathVfx(x1: number, y1: number, x2: number, y2: number) {
-    const p1 = this.gridToScreen(x1, y1);
-    const p2 = this.gridToScreen(x2, y2);
-    const g = this.acquireVfxGfx(95600, 0, 0, true);
-    const sx = p1.sx, sy = p1.sy - 28;
-    const dx = p2.sx - sx, dy = (p2.sy - 18) - sy;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len, ny = dx / len;
-    const spread = 24;
-    g.fillStyle(0xd9380f, 0.65);
-    g.fillTriangle(sx, sy, p2.sx + nx * spread, p2.sy - 18 + ny * spread, p2.sx - nx * spread, p2.sy - 18 - ny * spread);
-    g.fillStyle(0xffa94d, 0.85);
-    g.fillTriangle(sx, sy, p2.sx + nx * (spread * 0.55), p2.sy - 18 + ny * (spread * 0.55), p2.sx - nx * (spread * 0.55), p2.sy - 18 - ny * (spread * 0.55));
-    g.fillStyle(0xfff3bf, 0.95);
-    g.fillTriangle(sx, sy, sx + dx * 0.6 + nx * 6, sy + dy * 0.6 + ny * 6, sx + dx * 0.6 - nx * 6, sy + dy * 0.6 - ny * 6);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      alpha: 0,
-      duration: 280,
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnDragonBreath(x1, y1, x2, y2);
   }
 
   private spawnProjectileVfx(x1: number, y1: number, x2: number, y2: number, color: number, size: number) {
-    const p1 = this.gridToScreen(x1, y1);
-    const p2 = this.gridToScreen(x2, y2);
-    const g = this.acquireVfxGfx(95500, p1.sx, p1.sy - 26, true);
-    g.fillStyle(color, 0.42);
-    g.fillCircle(0, 0, size * 1.9);
-    g.fillStyle(color, 0.95);
-    g.fillCircle(0, 0, size);
-    g.fillStyle(0xfff8dc, 0.95);
-    g.fillCircle(-1, -1, size * 0.48);
-    this.activeVfxCount++;
-    this.tweens.add({
-      targets: g,
-      x: p2.sx,
-      y: p2.sy - 22,
-      duration: 210,
-      onComplete: () => this.releaseVfxGfx(g),
-    });
+    this.vfxSys.spawnProjectile(x1, y1, x2, y2, color, size);
   }
 
   // ==================== Main Real-Time Loop ====================
@@ -3825,6 +3518,14 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         if (p.sx < minSx || p.sx > maxSx || p.sy < minSy || p.sy > maxSy) continue;
         p.sprite.setScale(0.95 + Math.sin(time * 0.004) * 0.07);
       }
+      for (const n of this.npcs) {
+        if (n.def.name.includes('雕像') || n.sprite.texture.key.startsWith('v2_npc_')) continue;
+        const spr = n.sprite;
+        if (spr.x < minSx || spr.x > maxSx || spr.y < minSy || spr.y > maxSy) continue;
+        const pose: NpcPose = Math.floor((time + n.def.x * 230) / 920) % 2 === 0 ? 'idle' : 'idle1';
+        const texKey = getNpcTextureKey(this, n.def.role, n.def.name, pose, n.dir);
+        if (spr.texture.key !== texKey) spr.setTexture(texKey);
+      }
     }
 
     // Continuous drag-move when mouse held
@@ -3835,6 +3536,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       }
     }
 
+    this.updateAtmosphericLighting(now);
     this.updatePlayer(dt, now);
     this.updatePlayerSummon(dt, now);
     this.updateMonsters(dt, now);
@@ -3849,6 +3551,38 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     this.layoutWorldNameplates(now);
     this.updateMinimapAndPerf(now);
     this.updatePalaceOccupancy(now);
+  }
+
+  private updateAtmosphericLighting(now: number, force = false) {
+    this.lightingPass.updateAtmosphere(
+      now,
+      this.mapCfg,
+      this.torchGlows,
+      () => {
+        const envTint = this.lightingPass.currentEnvTint;
+        this.currentEnvTint = envTint;
+        const applyTint = (spr: Phaser.GameObjects.Image) => {
+          if (envTint === 0xffffff) spr.clearTint();
+          else spr.setTint(envTint);
+        };
+        for (const s of this.floorSprites) applyTint(s);
+        for (const obj of this.staticObjects) {
+          if (obj instanceof Phaser.GameObjects.Image) applyTint(obj);
+        }
+        if (this.sabukGateSprite) applyTint(this.sabukGateSprite);
+        for (const n of this.npcs) applyTint(n.sprite);
+        if (this.playerSummon) applyTint(this.playerSummon.sprite);
+        applyTint(this.playerSprite);
+        for (const m of this.monsters) {
+          if (m.lastTint === 0) applyTint(m.sprite);
+        }
+        for (const a of this.aiPlayers) {
+          if (a.lastTint === 0) applyTint(a.sprite);
+        }
+        for (const s of this.aiSummons) applyTint(s.sprite);
+      },
+      force
+    );
   }
 
   private updatePlayer(dt: number, now: number) {
@@ -3934,11 +3668,18 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
           this.py = next.y;
           this.pPath.shift();
         } else {
-          this.pDir = getIsoDirection(dx, dy);
+          this.pHeadingRad = this.turnHeadingRad(this.pHeadingRad, dx, dy, 14, dt);
+          this.pDir = getIsoDirection(Math.cos(this.pHeadingRad), Math.sin(this.pHeadingRad));
           const step = Math.min(d, speed * dt);
-          this.px += (dx / d) * step;
-          this.py += (dy / d) * step;
-          this.pWalkPhase += dt * (this.pRunning ? 13 : 8);
+          const nextX = this.px + (dx / d) * step;
+          const nextY = this.py + (dy / d) * step;
+          const movedDist = Math.hypot(nextX - this.px, nextY - this.py);
+          this.px = nextX;
+          this.py = nextY;
+          if (movedDist > 0.002) {
+            this.pLastMovedAt = now;
+            this.pWalkPhase += movedDist * (this.pRunning ? 2.45 : 2.1);
+          }
           // Moving breaks Taoist active stealth
           this.engine.buffs.stealthUntil = 0;
         }
@@ -3971,7 +3712,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       }
     }
 
-    // Update player sprite texture & visuals (armor + weapon + helmet + 4-frame stride!)
+    // Update player sprite texture & visuals (armor + weapon + helmet + 4-frame stride + idle breath!)
     const armorVis: ArmorVisual = (p.equipment.armor && ITEMS[p.equipment.armor.configId]?.armorVisual) || 'cloth';
     const wpVis: WeaponVisual = (p.equipment.weapon && ITEMS[p.equipment.weapon.configId]?.weaponVisual) || 'none';
     const hmId = p.equipment.helmet?.configId || '';
@@ -3985,30 +3726,53 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         : hmId
         ? 'bronze'
         : 'none';
-    let pose: CharPose = 'idle';
+    let pose: CharPose = Math.floor(now / 740) % 2 === 0 ? 'idle' : 'idle1';
     if (this.engine.isDead) pose = 'dead';
     else if (now < this.pHitFlashUntil) pose = 'hit';
     else if (now < this.pAttackAnimUntil) pose = 'attack';
     else if (now < this.pCastAnimUntil) pose = 'cast';
-    else if (this.pPath.length > 0) {
-      const f = Math.floor(this.pWalkPhase * 1.45) % 4;
+    else if (now - this.pLastMovedAt < 125) {
+      const f = Math.floor(this.pWalkPhase) % 4;
       pose = f === 0 ? 'walk0' : f === 1 ? 'walk1' : f === 2 ? 'walk2' : 'walk3';
     }
 
     const gColor = this.engine.getGuild(p.guildId)?.color;
-    const key = getCharacterTextureKey(this, p.playerClass, p.gender, armorVis, wpVis, this.pDir, pose, gColor, helmetVis);
     const { sx, sy } = this.gridToScreen(this.px, this.py);
     const pDepth = this.depthFor(this.px, this.py, 2);
-    if (key !== this.lastPlayerTexKey) {
-      this.lastPlayerTexKey = key;
-      this.playerSprite.setTexture(key);
+    const v2Sheet =
+      !this.engine.isDead && pose !== 'attack' && pose !== 'cast'
+        ? this.atlas?.resolvePlayerCharSheet(p.playerClass, armorVis, wpVis) ?? null
+        : null;
+    if (v2Sheet) {
+      const isMoving = pose.startsWith('walk');
+      const spec = this.atlas.getChar4x4Frame(v2Sheet, this.pDir, isMoving, this.pWalkPhase);
+      if (v2Sheet !== this.lastPlayerTexKey || spec.frame !== this.lastPlayerV2Frame) {
+        this.lastPlayerTexKey = v2Sheet;
+        this.lastPlayerV2Frame = spec.frame;
+        this.playerSprite.setTexture(v2Sheet, spec.frame);
+      }
+      if (spec.flipX !== this.lastPlayerV2FlipX) {
+        this.lastPlayerV2FlipX = spec.flipX;
+        this.playerSprite.setFlipX(spec.flipX);
+      }
+      const hitBumpY = now < this.pHitFlashUntil ? -2 : 0;
+      this.playerSprite.setOrigin(0.5, 0.89).setScale(0.315).setPosition(sx, sy + hitBumpY).setDepth(pDepth);
+    } else {
+      if (this.lastPlayerV2FlipX) {
+        this.lastPlayerV2FlipX = false;
+        this.playerSprite.setFlipX(false);
+      }
+      this.lastPlayerV2Frame = -1;
+      const key = getCharacterTextureKey(this, p.playerClass, p.gender, armorVis, wpVis, this.pDir, pose, gColor, helmetVis);
+      if (key !== this.lastPlayerTexKey) {
+        this.lastPlayerTexKey = key;
+        this.playerSprite.setTexture(key);
+      }
+      this.playerSprite.setOrigin(0.5, CHAR_ORIGIN_Y).setScale(CHAR_WORLD_SCALE).setPosition(sx, sy).setDepth(pDepth);
     }
-    this.playerSprite.setOrigin(0.5, 74 / 88).setPosition(sx, sy).setDepth(pDepth);
 
-    // Classic 1.76 Mir wax-candle/lantern aura follows player in dark dungeons
-    if (this.mapCfg.isDark) {
-      this.playerCandleAura.setPosition(sx, sy - 12);
-    }
+    // Classic 1.76 Mir wax-candle/lantern aura follows player in dark dungeons & moonlit nights
+    this.lightingPass.updatePlayerCandlePos(sx, sy, pDepth);
 
     // Smooth auto-fade occlusion when player walks behind tall buildings, gatehouse, or giant trees!
     for (const occ of this.occluders) {
@@ -4037,7 +3801,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const pkTag = nameCol === 'red' ? '[红名] ' : nameCol === 'gray' ? '[灰名] ' : '';
     const labelText = p.title ? `${pkTag}<${p.title}> ${p.name}` : `${pkTag}${p.name}`;
     const labelColor = nameCol === 'red' ? '#ff5c5c' : nameCol === 'gray' ? '#b3aba0' : '#f7f0e0';
-    this.playerLabel.setPosition(sx, sy - 60);
+    this.playerLabel.setPosition(sx, sy - 66);
     if (labelText !== this.lastPlayerLabelText) {
       this.lastPlayerLabelText = labelText;
       this.playerLabel.setText(labelText);
@@ -4055,7 +3819,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         this.lastPlayerGuildVisible = true;
         this.playerGuildLabel.setVisible(true);
       }
-      this.playerGuildLabel.setPosition(sx, sy - 73);
+      this.playerGuildLabel.setPosition(sx, sy - 79);
       if (gText !== this.lastPlayerGuildText) {
         this.lastPlayerGuildText = gText;
         this.playerGuildLabel.setText(gText);
@@ -4070,7 +3834,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     }
 
     if (this.engine.stallOpen && this.engine.inSafeZone && !this.engine.isDead) {
-      const signY = p.guildId ? sy - 89 : sy - 76;
+      const signY = p.guildId ? sy - 95 : sy - 82;
       const stallText = `【摊】${this.engine.economy.stallTitle}`;
       if (!this.lastPlayerStallVisible) {
         this.lastPlayerStallVisible = true;
@@ -4086,11 +3850,11 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       this.playerStallSign.setVisible(false);
     }
 
-    this.playerHpBg.setPosition(sx, sy - 55);
+    this.playerHpBg.setPosition(sx, sy - 60);
     const hpRatio = Math.max(0, Math.min(1, p.hp / Math.max(1, stats.maxHp)));
     const hpW = Math.round(34 * hpRatio);
     const hpCol = hpRatio < 0.3 ? 0xff4d4d : 0x3bd16f;
-    this.playerHpFill.setPosition(sx - 17, sy - 55);
+    this.playerHpFill.setPosition(sx - 17, sy - 60);
     if (hpW !== this.lastPlayerHpW) {
       this.lastPlayerHpW = hpW;
       this.playerHpFill.setSize(hpW, 2);
@@ -4108,22 +3872,18 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       this.playerShieldGfx.setDepth(this.depthFor(this.px, this.py, 3));
       const pulse = 0.66 + Math.sin(now * 0.008) * 0.14;
       this.playerShieldGfx.fillStyle(0x4dabf7, 0.14);
-      this.playerShieldGfx.fillEllipse(sx, sy - 28, 44, 58);
+      this.playerShieldGfx.fillEllipse(sx, sy - 30, 38, 58);
       this.playerShieldGfx.lineStyle(2.2, 0xffe066, pulse);
-      this.playerShieldGfx.strokeEllipse(sx, sy - 28, 44, 58);
+      this.playerShieldGfx.strokeEllipse(sx, sy - 30, 38, 58);
       this.playerShieldGfx.lineStyle(1, 0x99e9f2, 0.55);
-      this.playerShieldGfx.strokeEllipse(sx, sy - 28, 34, 48);
+      this.playerShieldGfx.strokeEllipse(sx, sy - 30, 28, 48);
     } else if (this.shieldWasActive) {
       this.shieldWasActive = false;
       this.playerShieldGfx.clear();
     }
 
-    // Smooth camera follow
-    const cam = this.cameras.main;
-    const targetX = sx - cam.width / 2;
-    const targetY = sy - cam.height / 2 + 24;
-    cam.scrollX += (targetX - cam.scrollX) * Math.min(1, dt * 8.5);
-    cam.scrollY += (targetY - cam.scrollY) * Math.min(1, dt * 8.5);
+    // Smooth V2 damped camera follow
+    this.camCtrl.update(sx, sy + 24, dt, now);
   }
 
   private updatePlayerSummon(dt: number, now: number) {
@@ -4186,25 +3946,34 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         const spd = s.kind === 'beast' ? 4.4 : 3.9;
         const nx = s.x + ((gx - s.x) / distToGoal) * spd * dt;
         const ny = s.y + ((gy - s.y) / distToGoal) * spd * dt;
+        if (Math.hypot(nx - s.x, ny - s.y) > 0.003) s.lastMovedAt = now;
         s.flipX = gx - gy < s.x - s.y;
         s.x = nx; s.y = ny;
       }
     }
 
-    const pose = now < s.hitFlashUntil ? 'hit' : now < s.attackAnimUntil ? 'attack' : distToGoal > 1.5 ? 'move' : 'idle';
+    const pose: MonsterPose =
+      now < s.hitFlashUntil
+        ? 'hit'
+        : now < s.attackAnimUntil
+        ? 'attack'
+        : now - s.lastMovedAt < 140
+        ? Math.floor(now / 220) % 2 === 0 ? 'move' : 'idle'
+        : Math.floor(now / 740) % 2 === 0 ? 'idle' : 'idle1';
     const tex = getMonsterTextureKey(
       this,
       s.kind === 'beast' ? 'summon_beast' : 'summon_skel',
       s.kind === 'beast' ? '#3a8c7a' : '#dcd6c8',
       s.kind === 'beast' ? '#ffd43b' : '#7a7265',
       pose,
-      s.flipX
+      s.flipX,
+      s.kind === 'beast' ? 'elite' : 'normal'
     );
     const scr = this.gridToScreen(s.x, s.y);
     s.sprite.setTexture(tex).setPosition(scr.sx, scr.sy).setDepth(this.depthFor(s.x, s.y, 1));
-    s.label.setPosition(scr.sx, scr.sy - 50);
-    s.hpBg.setPosition(scr.sx, scr.sy - 46);
-    s.hpFill.setPosition(scr.sx - 17, scr.sy - 46).setSize(34 * Math.max(0, s.hp / s.maxHp), 2);
+    s.label.setPosition(scr.sx, scr.sy - 58);
+    s.hpBg.setPosition(scr.sx, scr.sy - 54);
+    s.hpFill.setPosition(scr.sx - 17, scr.sy - 54).setSize(34 * Math.max(0, s.hp / s.maxHp), 2);
     this.engine.summonInfo = { name: s.name, hp: s.hp, maxHp: s.maxHp, level: s.level };
   }
 
@@ -4229,7 +3998,9 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
           m.poisonUntil = 0;
           m.paralyzedUntil = 0;
           m.sprite.setAlpha(1);
-          m.sprite.setTexture(getMonsterTextureKey(this, m.cfg.archetype, m.cfg.primaryColor, m.cfg.secondaryColor, 'idle', m.flipX));
+          this.applyMonsterVisualPose(m, 'idle', now);
+          this.envTintForSprite(m.sprite);
+          m.lastTint = 0;
           m.nameText.setVisible(true);
           if (m.cfg.tier === 'boss') {
             m.hpBarBg.setVisible(true); m.hpBarFill.setVisible(true);
@@ -4300,6 +4071,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
               if (now >= m.nextAttackAt) {
                 m.nextAttackAt = now + m.cfg.attackCooldownMs;
                 m.attackAnimUntil = now + 260;
+                m.dir = getIsoDirection(tx - m.x, ty - m.y);
                 m.flipX = tx - ty < m.x - m.y;
                 const dmg = m.cfg.dcMin + Math.floor(Math.random() * (m.cfg.dcMax - m.cfg.dcMin + 1));
 
@@ -4328,7 +4100,9 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
               const rx = Math.round(nx);
               const ry = Math.round(ny);
               if (rx >= 2 && ry >= 2 && rx < this.mapData.width - 2 && ry < this.mapData.height - 2 && !this.mapData.solid[ry * this.mapData.width + rx] && !this.isInSafeZone(nx, ny)) {
+                m.dir = getIsoDirection(tx - m.x, ty - m.y);
                 m.flipX = tx - ty < m.x - m.y;
+                if (Math.hypot(nx - m.x, ny - m.y) > 0.004) m.lastMovedAt = now;
                 m.x = nx; m.y = ny;
               }
             }
@@ -4346,9 +4120,13 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
             }
           } else {
             const spd = m.cfg.moveSpeed * (m.state === 'patrol' ? 0.55 : 0.9);
+            m.dir = getIsoDirection(dx, dy);
             m.flipX = dx - dy < 0;
-            m.x += (dx / d) * spd * dt;
-            m.y += (dy / d) * spd * dt;
+            const stepX = (dx / d) * spd * dt;
+            const stepY = (dy / d) * spd * dt;
+            if (Math.hypot(stepX, stepY) > 0.004) m.lastMovedAt = now;
+            m.x += stepX;
+            m.y += stepY;
           }
         }
       }
@@ -4380,19 +4158,30 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       const showMonLabel = allowMonLabel && (isSelectedMon || m.cfg.tier === 'boss' || !this.nameplateSuppressedSet.has(m.nameText));
       m.nameText.setVisible(showMonLabel);
 
-      const isMoving = m.state === 'patrol' || m.state === 'return' || (m.state === 'chase' && now > m.attackAnimUntil);
-      const pose = now < m.hitFlashUntil ? 'hit' : now < m.attackAnimUntil ? 'attack' : isMoving && Math.floor(now / 260) % 2 === 0 ? 'move' : 'idle';
-      m.sprite
-        .setTexture(getMonsterTextureKey(this, m.cfg.archetype, m.cfg.primaryColor, m.cfg.secondaryColor, pose, m.flipX))
-        .setPosition(scr.sx, scr.sy)
-        .setDepth(this.depthFor(m.x, m.y, 1));
-      // Status tints: poison (green) > paralyzed (stone gray) > frost slow (ice cyan)
-      if (now < m.poisonUntil) m.sprite.setTint(0x76e058);
-      else if (now < m.paralyzedUntil) m.sprite.setTint(0x9ea3ad);
-      else if (now < m.slowUntil) m.sprite.setTint(0x99e9f2);
-      else m.sprite.clearTint();
+      const isMoving = now - m.lastMovedAt < 140;
+      const pose: MonsterPose =
+        now < m.hitFlashUntil
+          ? 'hit'
+          : now < m.attackAnimUntil
+          ? 'attack'
+          : isMoving && Math.floor(now / 220) % 2 === 0
+          ? 'move'
+          : Math.floor((now + m.spawnX * 140) / 720) % 2 === 0
+          ? 'idle'
+          : 'idle1';
+      this.applyMonsterVisualPose(m, pose, now);
+      m.sprite.setPosition(scr.sx, scr.sy).setDepth(this.depthFor(m.x, m.y, 1));
+      // Status tints: poison (green) > paralyzed (stone gray) > frost slow (ice cyan) > envTint
+      const mTint = now < m.poisonUntil ? 1 : now < m.paralyzedUntil ? 2 : now < m.slowUntil ? 3 : 0;
+      if (mTint !== m.lastTint) {
+        m.lastTint = mTint;
+        if (mTint === 1) m.sprite.setTint(0x76e058);
+        else if (mTint === 2) m.sprite.setTint(0x9ea3ad);
+        else if (mTint === 3) m.sprite.setTint(0x99e9f2);
+        else this.envTintForSprite(m.sprite);
+      }
 
-      const yOff = 46 * m.cfg.scale;
+      const yOff = 58 * m.cfg.scale;
       const monDy = isSelectedMon ? 0 : (this.nameplateOffsetMap.get(m.nameText) ?? 0);
       if (showMonLabel) m.nameText.setPosition(scr.sx, scr.sy - yOff + monDy);
       const showHp = m.hp < m.maxHp || m.cfg.tier === 'boss' || isSelectedMon;
@@ -4456,14 +4245,16 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       isBeast ? '#3a8c7a' : '#dcd6c8',
       isBeast ? owner.guildColor : '#8c8374',
       'idle',
-      false
+      false,
+      isBeast ? 'elite' : 'normal'
     );
     const maxHp = isBeast ? 560 + owner.sc * 7 : 260 + owner.sc * 4;
     const dc = isBeast ? Math.round(28 + owner.sc * 0.95) : Math.round(16 + owner.sc * 0.6);
-    const sprite = this.add.image(sx, sy, tex).setOrigin(0.5, 0.85).setScale(isBeast ? 1.05 : 0.88);
-    const hpBg = this.add.rectangle(sx, sy - 40, 24, 3, 0x000000, 0.78).setDepth(8238);
+    const sprite = this.add.image(sx, sy, tex).setOrigin(0.5, MONSTER_ORIGIN_Y).setScale(isBeast ? 0.92 : 0.78);
+    this.envTintForSprite(sprite);
+    const hpBg = this.add.rectangle(sx, sy - 48, 24, 3, 0x000000, 0.78).setDepth(8238);
     const hpFill = this.add
-      .rectangle(sx - 11, sy - 40, 22, 2, this.getColorInt(owner.guildColor), 1)
+      .rectangle(sx - 11, sy - 48, 22, 2, this.getColorInt(owner.guildColor), 1)
       .setOrigin(0, 0.5)
       .setDepth(8239);
     const id = genUid('aisum');
@@ -4488,6 +4279,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       attackAnimUntil: 0,
       hitFlashUntil: 0,
       flipX: false,
+      lastMovedAt: 0,
       lastTexKey: tex,
       lastVis: true,
       lastHpW: 22,
@@ -4596,6 +4388,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
           const rx = Math.round(nx);
           const ry = Math.round(ny);
           if (rx >= 2 && ry >= 2 && rx < this.mapData.width - 2 && ry < this.mapData.height - 2 && !this.mapData.solid[ry * this.mapData.width + rx]) {
+            if (Math.hypot(nx - s.x, ny - s.y) > 0.003) s.lastMovedAt = now;
             s.x = nx; s.y = ny; s.flipX = dx < 0;
           }
         }
@@ -4611,14 +4404,20 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       }
       if (!vis) continue;
 
-      const pose = now < s.attackAnimUntil ? 'attack' : distOwner > 2.5 || target ? (Math.floor(now / 280) % 2 === 0 ? 'move' : 'idle') : 'idle';
+      const pose: MonsterPose =
+        now < s.attackAnimUntil
+          ? 'attack'
+          : now - s.lastMovedAt < 140
+          ? Math.floor(now / 220) % 2 === 0 ? 'move' : 'idle'
+          : Math.floor(now / 740) % 2 === 0 ? 'idle' : 'idle1';
       const key = getMonsterTextureKey(
         this,
         s.kind === 'beast' ? 'summon_beast' : 'summon_skel',
         s.kind === 'beast' ? '#3a8c7a' : '#dcd6c8',
         s.kind === 'beast' ? s.guildColor : '#8c8374',
         pose,
-        s.flipX
+        s.flipX,
+        s.kind === 'beast' ? 'elite' : 'normal'
       );
       if (key !== s.lastTexKey) {
         s.lastTexKey = key;
@@ -4630,8 +4429,8 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         s.lastSX = rsx;
         s.lastSY = rsy;
         s.sprite.setPosition(rsx, rsy).setDepth(this.depthFor(s.x, s.y, 0.9));
-        s.hpBg.setPosition(rsx, rsy - 40);
-        s.hpFill.setPosition(rsx - 11, rsy - 40);
+        s.hpBg.setPosition(rsx, rsy - 48);
+        s.hpFill.setPosition(rsx - 11, rsy - 48);
       }
       const hw = Math.round(22 * Math.max(0, s.hp / s.maxHp));
       if (hw !== s.lastHpW) {
@@ -4925,18 +4724,50 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         a.hpFill.setVisible(showHp);
       }
 
-      let pose: CharPose = 'idle';
+      let pose: CharPose = ((i + Math.floor(now / 760)) & 1) === 0 ? 'idle' : 'idle1';
       if (now < a.hitFlashUntil) pose = 'hit';
       else if (now < a.attackAnimUntil) pose = 'attack';
       else if (now < a.castAnimUntil) pose = 'cast';
-      else if (a.path.length > 0 || (isSiegeCombatMap && a.aiState !== 'regroup' && siege.phase !== 'prepare')) {
-        pose = Math.floor(a.walkPhase) % 2 === 0 ? 'walk0' : 'walk1';
+      else if (now - a.lastMovedAt < 145) {
+        const f = Math.floor(a.walkPhase) % 4;
+        pose = f === 0 ? 'walk0' : f === 1 ? 'walk1' : f === 2 ? 'walk2' : 'walk3';
       }
 
-      const texKey = getCharacterTextureKey(this, a.playerClass, a.gender, a.armor, a.weapon, a.dir, pose, a.guildColor, a.helmet);
-      if (texKey !== a.lastTexKey) {
-        a.lastTexKey = texKey;
-        a.sprite.setTexture(texKey);
+      const v2Sheet =
+        pose !== 'attack' && pose !== 'cast'
+          ? this.atlas?.resolvePlayerCharSheet(a.playerClass, a.armor, a.weapon) ?? null
+          : null;
+      if (v2Sheet) {
+        const isMoving = pose.startsWith('walk');
+        const spec = this.atlas.getChar4x4Frame(v2Sheet, a.dir, isMoving, a.walkPhase);
+        if (v2Sheet !== a.lastTexKey || spec.frame !== a.lastFrame) {
+          a.lastTexKey = v2Sheet;
+          a.lastFrame = spec.frame;
+          a.sprite.setTexture(v2Sheet, spec.frame);
+        }
+        if (spec.flipX !== Boolean(a.lastFlipX)) {
+          a.lastFlipX = spec.flipX;
+          a.sprite.setFlipX(spec.flipX);
+        }
+        if (!a.lastIsV2) {
+          a.lastIsV2 = true;
+          a.sprite.setOrigin(0.5, 0.89).setScale(a.isLeader ? 0.334 : 0.315);
+        }
+      } else {
+        if (a.lastFlipX) {
+          a.lastFlipX = false;
+          a.sprite.setFlipX(false);
+        }
+        if (a.lastIsV2) {
+          a.lastIsV2 = false;
+          a.lastFrame = -1;
+          a.sprite.setOrigin(0.5, CHAR_ORIGIN_Y).setScale(a.isLeader ? CHAR_WORLD_SCALE * 1.06 : CHAR_WORLD_SCALE);
+        }
+        const texKey = getCharacterTextureKey(this, a.playerClass, a.gender, a.armor, a.weapon, a.dir, pose, a.guildColor, a.helmet);
+        if (texKey !== a.lastTexKey) {
+          a.lastTexKey = texKey;
+          a.sprite.setTexture(texKey);
+        }
       }
 
       const tintCode = now < a.poisonUntil ? 1 : now < a.paralyzedUntil ? 2 : now < a.slowUntil ? 3 : 0;
@@ -4945,7 +4776,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         if (tintCode === 1) a.sprite.setTint(0x76e058);
         else if (tintCode === 2) a.sprite.setTint(0x9ea3ad);
         else if (tintCode === 3) a.sprite.setTint(0x99e9f2);
-        else a.sprite.clearTint();
+        else this.envTintForSprite(a.sprite);
       }
 
       const rsx = Math.round(scr.sx);
@@ -4956,11 +4787,11 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
         a.lastSY = rsy;
         a.sprite.setPosition(rsx, rsy).setDepth(this.depthFor(a.x, a.y, a.isLeader ? 1.3 : 1));
       }
-      if (showLabel) a.label.setPosition(rsx, rsy - (a.isLeader ? 55 : 50) + aiLabelDy);
+      if (showLabel) a.label.setPosition(rsx, rsy - (a.isLeader ? 64 : 59) + aiLabelDy);
       if (showHp) {
         const barInnerW = a.isLeader ? 34 : 26;
-        a.hpBg.setPosition(rsx, rsy - 46);
-        a.hpFill.setPosition(rsx - barInnerW / 2, rsy - 46);
+        a.hpBg.setPosition(rsx, rsy - 54);
+        a.hpFill.setPosition(rsx - barInnerW / 2, rsy - 54);
       }
 
       if (showHp) {
@@ -5491,25 +5322,31 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
     const dy = ty - a.y;
     const d = Math.hypot(dx, dy);
     if (d < 0.1) return;
+    const now = Date.now();
+    const prevX = a.x;
+    const prevY = a.y;
     const step = Math.min(d, speed * dt);
     const nx = a.x + (dx / d) * step;
     const ny = a.y + (dy / d) * step;
     const rx = Math.round(nx);
     const ry = Math.round(ny);
+    a.headingRad = this.turnHeadingRad(a.headingRad, dx, dy, 13, dt);
+    a.dir = getIsoDirection(Math.cos(a.headingRad), Math.sin(a.headingRad));
     if (rx >= 2 && ry >= 2 && rx < this.mapData.width - 2 && ry < this.mapData.height - 2 && !this.mapData.solid[ry * this.mapData.width + rx]) {
       a.x = nx; a.y = ny;
-      a.dir = getIsoDirection(dx, dy);
-      a.walkPhase += dt * 9;
     } else {
       const sx = Math.round(a.x + Math.sign(dx) * step * 2);
       const sy = Math.round(a.y + Math.sign(dy) * step * 2);
       if (sx >= 2 && sx < this.mapData.width - 2 && !this.mapData.solid[Math.round(a.y) * this.mapData.width + sx]) {
         a.x += Math.sign(dx) * step * 0.72;
-        a.walkPhase += dt * 7;
       } else if (sy >= 2 && sy < this.mapData.height - 2 && !this.mapData.solid[sy * this.mapData.width + Math.round(a.x)]) {
         a.y += Math.sign(dy) * step * 0.72;
-        a.walkPhase += dt * 7;
       }
+    }
+    const moved = Math.hypot(a.x - prevX, a.y - prevY);
+    if (moved > 0.003) {
+      a.lastMovedAt = now;
+      a.walkPhase += moved * 2.15;
     }
   }
 
@@ -6078,7 +5915,7 @@ export class MarfaScene extends Phaser.Scene implements SceneBridge {
       monsterCount,
       aiCount,
       lootCount: this.loots.length,
-      vfxCount: this.activeVfxCount,
+      vfxCount: this.activeVfxCount + (this.vfxSys?.activeCount ?? 0),
     };
     this.engine.emit();
   }

@@ -94,6 +94,7 @@ export interface ItemConfig {
   armorVisual?: ArmorVisual;
   iconKey: string;
   iconColor: string;
+  v2Icon?: string;
   description: string;
   // Consumable effects
   healHp?: number;
@@ -178,6 +179,7 @@ export type MonsterArchetype =
   | 'scarecrow'
   | 'cat'
   | 'orc'
+  | 'orc_elite'
   | 'snake'
   | 'skeleton'
   | 'zombie'

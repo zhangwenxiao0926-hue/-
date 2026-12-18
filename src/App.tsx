@@ -86,9 +86,9 @@ const GameViewport: React.FC<{
         width: window.innerWidth,
         height: window.innerHeight,
         backgroundColor: '#0b0907',
-        pixelArt: true,
-        antialias: false,
-        roundPixels: true,
+        pixelArt: false,
+        antialias: true,
+        roundPixels: false,
         scale: {
           mode: Phaser.Scale.RESIZE,
           autoCenter: Phaser.Scale.NO_CENTER,

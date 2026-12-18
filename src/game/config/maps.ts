@@ -200,6 +200,7 @@ const RAW_MAPS: MapConfig[] = [
       { monsterId: 'm_scarecrow', count: 10, x: 40, y: 38, radius: 10 },
       { monsterId: 'm_rakecat', count: 8, x: 14, y: 40, radius: 10 },
       { monsterId: 'm_hookcat', count: 6, x: 43, y: 26, radius: 8 },
+      { monsterId: 'm_orc_elite', count: 2, x: 42, y: 19, radius: 5 },
     ],
     description: '参天古银杏树庇佑的新手村落，无数玛法传奇皆从这里挥出第一剑。',
   },

@@ -33,8 +33,7 @@
 
   canvas {
     display: block;
-    image-rendering: pixelated;
-    image-rendering: crisp-edges;
+    image-rendering: auto;
   }
 
   button:focus-visible,

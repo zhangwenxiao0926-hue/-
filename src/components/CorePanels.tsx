@@ -1,9 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArmorVisual, EquipSlot, HudSnapshot, ItemInstance, WeaponVisual } from '../game/types';
 import { getDisplayItemName, isEquipmentCategory, ITEMS, RARITY_COLORS } from '../game/config/items';
 import { CLASS_NAMES } from '../game/config/quests';
 import { getSkillsByClass } from '../game/config/skills';
-import { getCharacterPreviewUrl, getItemIconUrl, HelmetVisual } from '../game/systems/textures';
+import {
+  getCharacterPreviewUrl,
+  getItemIconUrl,
+  HelmetVisual,
+  preloadV2CharacterPreviewSheets,
+} from '../game/systems/textures';
 import {
   compareEquipItems,
   EQUIP_SLOT_LABELS,
@@ -72,6 +77,12 @@ export const CharacterPanel: React.FC<{
   const guild = engine.getGuild(player.guildId);
   const [previewDir, setPreviewDir] = useState(4); // default facing South toward viewer
   const [viewMode, setViewMode] = useState<'sprite' | 'portrait'>('sprite');
+  const [v2SheetRev, setV2SheetRev] = useState(0);
+
+  useEffect(() => {
+    if (player.playerClass !== 'warrior') return;
+    return preloadV2CharacterPreviewSheets(() => setV2SheetRev((v) => v + 1));
+  }, [player.playerClass]);
 
   const armorCfg = player.equipment.armor ? ITEMS[player.equipment.armor.configId] : null;
   const weaponCfg = player.equipment.weapon ? ITEMS[player.equipment.weapon.configId] : null;
@@ -90,7 +101,7 @@ export const CharacterPanel: React.FC<{
         guild?.color,
         previewDir
       ),
-    [player.playerClass, player.gender, armorVis, weaponVis, helmetVis, guild?.color, previewDir]
+    [player.playerClass, player.gender, armorVis, weaponVis, helmetVis, guild?.color, previewDir, v2SheetRev]
   );
 
   const renderSlot = (slot: EquipSlot) => {
@@ -209,11 +220,11 @@ export const CharacterPanel: React.FC<{
                     border: '1px solid rgba(138,106,58,0.22)',
                   }}
                 />
-                {/* Crisp live 8-direction pixel sprite reflecting weapon + armor + helmet */}
+                {/* Live 8-direction semi-realistic sprite reflecting weapon + armor + helmet */}
                 <img
                   src={spritePreviewUrl}
                   alt={player.name}
-                  className="relative z-10 w-[132px] h-[145px] mir-pixelated -mt-2 drop-shadow-[0_6px_8px_rgba(0,0,0,0.9)]"
+                  className="relative z-10 w-[134px] h-[163px] object-contain -mt-2 drop-shadow-[0_6px_8px_rgba(0,0,0,0.9)]"
                 />
                 {/* Rotate left / right arrows */}
                 <button
